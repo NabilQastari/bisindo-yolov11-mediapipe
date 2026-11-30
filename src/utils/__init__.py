@@ -17,9 +17,11 @@ from .geometry import (
     is_finger_extended,
     count_extended_fingers,
     extract_dual_hand_features,
-    disambiguate_bisindo_pair
+    disambiguate_bisindo_pair,
+    detect_command_pose
 )
 from .camera_gui import probe_cameras, launch_input_selector_gui
+from .word_predictor import WordPredictor
 
 __all__ = [
     "calculate_wrist_distance",
@@ -36,6 +38,8 @@ __all__ = [
     "count_extended_fingers",
     "extract_dual_hand_features",
     "disambiguate_bisindo_pair",
+    "detect_command_pose",
     "probe_cameras",
-    "launch_input_selector_gui"
+    "launch_input_selector_gui",
+    "WordPredictor"
 ]

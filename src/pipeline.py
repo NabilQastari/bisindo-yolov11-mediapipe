@@ -32,7 +32,8 @@ from src.modules.dual_hand_detector import DualHandDetector
 from src.modules.velocity_filter import VelocityAwareFilter, TransitionState
 from src.modules.landmark_classifier import LandmarkClassifierWrapper
 from src.utils.box_utils import compute_square_unified_roi, crop_square_roi
-from src.utils.geometry import disambiguate_bisindo_pair
+from src.utils.geometry import disambiguate_bisindo_pair, detect_command_pose
+from src.utils.word_predictor import WordPredictor
 from src.utils.camera_gui import launch_input_selector_gui
 
 BISINDO_CLASSES = [chr(i) for i in range(ord('A'), ord('Z') + 1)]
@@ -156,6 +157,83 @@ class BisindoPipeline:
         self.last_stable_letter: str = ""
         self.stable_letter_frames: int = 0
 
+        # Command poses (Enter / Backspace), Word Prediction & Subtitle HUD
+        self.word_predictor = WordPredictor()
+        self.current_suggestions: List[str] = []
+        self.command_poses_enabled: bool = True
+        self.cmd_hold_name: str = ""
+        self.cmd_hold_count: int = 0
+        self.cmd_cooldown: int = 0
+        self.subtitle_text: str = ""
+        self.subtitle_until: float = 0.0
+        self.toast_text: str = ""
+        self.toast_until: float = 0.0
+
+    def _show_toast(self, text: str, duration: float = 1.6) -> None:
+        self.toast_text = text
+        self.toast_until = time.perf_counter() + duration
+
+    def _reset_cmd_hold(self) -> None:
+        self.cmd_hold_name = ""
+        self.cmd_hold_count = 0
+
+    def _update_suggestions(self) -> List[str]:
+        draft = "".join(self.recognized_letters)
+        if not draft or draft.endswith(" "):
+            self.current_suggestions = []
+        else:
+            last_token = draft.split(" ")[-1]
+            self.current_suggestions = self.word_predictor.suggest(last_token, top_k=3)
+        return self.current_suggestions
+
+    def _trigger_backspace(self) -> bool:
+        if not self.recognized_letters:
+            return False
+        self.recognized_letters.pop()
+        self.last_stable_letter = ""
+        self.stable_letter_frames = 0
+        self.prob_buffer.clear()
+        self._update_suggestions()
+        self._show_toast("<- Hapus 1 huruf", duration=1.3)
+        return True
+
+    def _trigger_enter(self) -> bool:
+        draft = "".join(self.recognized_letters)
+        if not draft.strip():
+            return False
+
+        # If currently spelling a partial word that has a stronger completion, accept it first
+        if not draft.endswith(" "):
+            parts = draft.split(" ")
+            last_tok = parts[-1]
+            suggs = self.word_predictor.suggest(last_tok, top_k=3)
+            if suggs and suggs[0] != last_tok:
+                completed = suggs[0]
+                parts[-1] = completed
+                new_draft = " ".join(parts) + " "
+                self.recognized_letters = list(new_draft)
+                self.word_predictor.learn_word(completed)
+                self.last_stable_letter = ""
+                self.stable_letter_frames = 0
+                self.prob_buffer.clear()
+                self._update_suggestions()
+                self._show_toast(f"+ {completed}", duration=1.6)
+                return True
+
+        # Otherwise commit the full composed sentence to the Live Subtitle Bar
+        final_sentence = " ".join(draft.strip().split())
+        for tok in final_sentence.split(" "):
+            self.word_predictor.learn_word(tok)
+        self.subtitle_text = final_sentence
+        self.subtitle_until = time.perf_counter() + 5.5
+        self.recognized_letters.clear()
+        self.last_stable_letter = ""
+        self.stable_letter_frames = 0
+        self.prob_buffer.clear()
+        self.current_suggestions = []
+        self._show_toast("TERKIRIM -> Subtitle", duration=1.8)
+        return True
+
     def _predict_yolo_probs(self, clean_frame: np.ndarray, roi_sq: np.ndarray) -> Optional[np.ndarray]:
         """Returns 26-class probability vector ordered A..Z from YOLO model."""
         if self.yolo_model is None:
@@ -225,10 +303,14 @@ class BisindoPipeline:
         # Draw landmarks ONLY on annotated copy
         annotated = self.detector.draw_landmarks(clean_frame, res)
 
+        if self.cmd_cooldown > 0:
+            self.cmd_cooldown -= 1
+
         active_pred = "-"
         top3_str = "-"
         disambig_note: Optional[str] = None
         roi_sq_preview: Optional[np.ndarray] = None
+        cmd_status_bar: Optional[tuple] = None
 
         if is_stable and roi_info['square_box'] is not None:
             self.non_stable_streak = 0
@@ -239,48 +321,82 @@ class BisindoPipeline:
             roi_sq = crop_square_roi(clean_frame, roi_info['square_box'], out_size=224)
             roi_sq_preview = roi_sq
 
-            p_yolo = self._predict_yolo_probs(clean_frame, roi_sq)
-            p_lm = self.landmark_clf.predict_proba(res.landmarks_left, res.landmarks_right) if self.landmark_clf else None
+            cmd = (
+                detect_command_pose(res.landmarks_left, res.landmarks_right)
+                if (self.command_poses_enabled and len(self.recognized_letters) > 0)
+                else None
+            )
 
-            if p_yolo is not None and p_lm is not None:
-                p_fused = 0.50 * p_yolo + 0.50 * p_lm
-            elif p_yolo is not None:
-                p_fused = p_yolo
-            elif p_lm is not None:
-                p_fused = p_lm
-            else:
-                p_fused = None
-
-            if p_fused is not None:
-                self.prob_buffer.append(p_fused)
-                # Recency-weighted smoothing so switching poses responds quickly
-                weights = np.arange(1, len(self.prob_buffer) + 1, dtype=np.float32)
-                weights /= weights.sum()
-                p_smooth = np.sum([w_i * p_i for w_i, p_i in zip(weights, self.prob_buffer)], axis=0)
-                prob_dict: Dict[str, float] = {BISINDO_CLASSES[i]: float(p_smooth[i]) for i in range(len(BISINDO_CLASSES))}
-
-                final_letter, final_conf, disambig_note = disambiguate_bisindo_pair(
-                    prob_dict, res.landmarks_left, res.landmarks_right
-                )
-
-                top3 = sorted(prob_dict.items(), key=lambda kv: kv[1], reverse=True)[:3]
-                top3_str = " | ".join(f"{c}:{p*100:.0f}%" for c, p in top3)
-
-                if final_conf >= 0.35:
-                    active_pred = f"{final_letter} ({final_conf*100:.0f}%)"
-                    if final_letter == self.last_stable_letter:
-                        self.stable_letter_frames += 1
-                        if self.stable_letter_frames == 4:
-                            self.recognized_letters.append(final_letter)
-                    else:
-                        self.last_stable_letter = final_letter
-                        self.stable_letter_frames = 1
+            if cmd is not None:
+                self.prob_buffer.clear()
+                if self.cmd_cooldown > 0:
+                    active_pred = f"JEDA POSE ({cmd})..."
+                    self._reset_cmd_hold()
                 else:
-                    active_pred = f"Kurang Jelas ({final_letter} {final_conf*100:.0f}%)"
+                    if cmd == self.cmd_hold_name:
+                        self.cmd_hold_count += 1
+                    else:
+                        self.cmd_hold_name = cmd
+                        self.cmd_hold_count = 1
+
+                    req_frames = 5 if cmd == "ENTER" else 4
+                    ratio = min(1.0, self.cmd_hold_count / float(req_frames))
+                    cmd_status_bar = (cmd, ratio)
+                    active_pred = f"POSE PERINTAH: {cmd} ({int(ratio * 100)}%)"
+
+                    if self.cmd_hold_count >= req_frames:
+                        if cmd == "BACKSPACE":
+                            self._trigger_backspace()
+                        elif cmd == "ENTER":
+                            self._trigger_enter()
+                        self._reset_cmd_hold()
+                        self.cmd_cooldown = 12
             else:
-                active_pred = "SIAP (Model Belum Dimuat)"
+                self._reset_cmd_hold()
+                p_yolo = self._predict_yolo_probs(clean_frame, roi_sq)
+                p_lm = self.landmark_clf.predict_proba(res.landmarks_left, res.landmarks_right) if self.landmark_clf else None
+
+                if p_yolo is not None and p_lm is not None:
+                    p_fused = 0.50 * p_yolo + 0.50 * p_lm
+                elif p_yolo is not None:
+                    p_fused = p_yolo
+                elif p_lm is not None:
+                    p_fused = p_lm
+                else:
+                    p_fused = None
+
+                if p_fused is not None:
+                    self.prob_buffer.append(p_fused)
+                    # Recency-weighted smoothing so switching poses responds quickly
+                    weights = np.arange(1, len(self.prob_buffer) + 1, dtype=np.float32)
+                    weights /= weights.sum()
+                    p_smooth = np.sum([w_i * p_i for w_i, p_i in zip(weights, self.prob_buffer)], axis=0)
+                    prob_dict: Dict[str, float] = {BISINDO_CLASSES[i]: float(p_smooth[i]) for i in range(len(BISINDO_CLASSES))}
+
+                    final_letter, final_conf, disambig_note = disambiguate_bisindo_pair(
+                        prob_dict, res.landmarks_left, res.landmarks_right
+                    )
+
+                    top3 = sorted(prob_dict.items(), key=lambda kv: kv[1], reverse=True)[:3]
+                    top3_str = " | ".join(f"{c}:{p*100:.0f}%" for c, p in top3)
+
+                    if final_conf >= 0.35:
+                        active_pred = f"{final_letter} ({final_conf*100:.0f}%)"
+                        if final_letter == self.last_stable_letter:
+                            self.stable_letter_frames += 1
+                            if self.stable_letter_frames == 4:
+                                self.recognized_letters.append(final_letter)
+                                self._update_suggestions()
+                        else:
+                            self.last_stable_letter = final_letter
+                            self.stable_letter_frames = 1
+                    else:
+                        active_pred = f"Kurang Jelas ({final_letter} {final_conf*100:.0f}%)"
+                else:
+                    active_pred = "SIAP (Model Belum Dimuat)"
 
         elif state == TransitionState.TRANSITION:
+            self._reset_cmd_hold()
             self.non_stable_streak += 1
             if self.non_stable_streak >= 2:
                 self.prob_buffer.clear()
@@ -288,6 +404,7 @@ class BisindoPipeline:
                 cv2.rectangle(annotated, (box[0], box[1]), (box[2], box[3]), (0, 165, 255), 1)
             active_pred = "TRANSISI..."
         else:
+            self._reset_cmd_hold()
             self.non_stable_streak += 1
             if self.non_stable_streak >= 2:
                 self.prob_buffer.clear()
@@ -296,6 +413,7 @@ class BisindoPipeline:
         # 4. Header Bar
         cv2.rectangle(annotated, (0, 0), (w, 65), (25, 25, 25), -1)
         mirror_lbl = " [MIRROR]" if self.mirror_mode else ""
+        cmd_lbl = "ON" if self.command_poses_enabled else "OFF"
         cv2.putText(
             annotated, f"BISINDO Hybrid (YOLOv11-cls + Landmark MLP) | {source_label}{mirror_lbl}",
             (15, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2
@@ -307,8 +425,8 @@ class BisindoPipeline:
 
         state_color = (0, 255, 0) if is_stable else ((0, 165, 255) if state == TransitionState.TRANSITION else (160, 160, 160))
         cv2.putText(
-            annotated, f"Status: {state.value} (Speed: {speed:.2f}) | ROI Mode: {roi_info['mode']}",
-            (15, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.48, state_color, 1
+            annotated, f"Status: {state.value} (Speed: {speed:.2f}) | ROI: {roi_info['mode']} | PoseCmd: {cmd_lbl}",
+            (15, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.46, state_color, 1
         )
 
         # 5. Picture-in-Picture Model ROI Preview (Top-Right below header)
@@ -322,30 +440,95 @@ class BisindoPipeline:
             cv2.rectangle(annotated, (px1, py2), (px2, py2 + 20), (25, 25, 25), -1)
             cv2.putText(annotated, "Model ROI", (px1 + 26, py2 + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 0), 1)
 
-        # 6. Bottom HUD Sentence & Top-3 Box
-        hud_top = max(70, h - 108)
-        cv2.rectangle(annotated, (15, hud_top), (w - 15, h - 12), (20, 20, 20), -1)
-        cv2.rectangle(annotated, (15, hud_top), (w - 15, h - 12), (80, 80, 80), 1)
+        # 5b. Command Pose Progress Pill or Pop Confirmation Toast (Top-Center, out of hand area)
+        now = time.perf_counter()
+        if cmd_status_bar is not None and w >= 360:
+            cmd_name, ratio = cmd_status_bar
+            bar_w = min(290, w - 180)
+            bx1 = max(15, (w - bar_w) // 2)
+            by1, by2 = 76, 114
+            fill_color = (0, 210, 120) if cmd_name == "ENTER" else (60, 110, 255)
+            cv2.rectangle(annotated, (bx1, by1), (bx1 + bar_w, by2), (25, 25, 25), -1)
+            cv2.rectangle(annotated, (bx1, by1), (bx1 + bar_w, by2), fill_color, 2)
+            fill_w = int((bar_w - 8) * ratio)
+            if fill_w > 0:
+                cv2.rectangle(annotated, (bx1 + 4, by2 - 10), (bx1 + 4 + fill_w, by2 - 4), fill_color, -1)
+            lbl = "TAHAN: ENTER / KIRIM" if cmd_name == "ENTER" else "TAHAN: HAPUS 1 HURUF"
+            cv2.putText(annotated, lbl, (bx1 + 12, by1 + 21), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2)
+        elif self.toast_text and now < self.toast_until and w >= 300:
+            rem = self.toast_until - now
+            alpha = min(1.0, rem / 0.5)
+            (tw, _), _ = cv2.getTextSize(self.toast_text, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
+            tx1 = max(20, (w - tw - 32) // 2)
+            tx2 = min(w - 20, tx1 + tw + 32)
+            ty1, ty2 = 76, 112
+            overlay = annotated.copy()
+            cv2.rectangle(overlay, (tx1, ty1), (tx2, ty2), (18, 85, 40), -1)
+            cv2.rectangle(overlay, (tx1, ty1), (tx2, ty2), (0, 255, 160), 2)
+            cv2.putText(overlay, self.toast_text, (tx1 + 16, ty1 + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+            annotated = cv2.addWeighted(overlay, 0.85 * alpha, annotated, 1.0 - 0.85 * alpha, 0)
+
+        # 6. Bottom HUD Sentence, Word Predictor & Live Subtitle Bar
+        hud_top = max(70, h - 134)
+
+        # Live Subtitle Bar floating cleanly right above the Bottom HUD (fades over last 1.2s)
+        if self.subtitle_text and now < self.subtitle_until:
+            rem_sub = self.subtitle_until - now
+            sub_alpha = min(1.0, rem_sub / 1.2)
+            sub_disp = self.subtitle_text[-48:]
+            (sw, sh), _ = cv2.getTextSize(sub_disp, cv2.FONT_HERSHEY_SIMPLEX, 0.92, 2)
+            sx1 = max(20, (w - sw - 44) // 2)
+            sx2 = min(w - 20, sx1 + sw + 44)
+            sy2 = hud_top - 10
+            sy1 = max(72, sy2 - (sh + 26))
+            if sy2 > sy1 + 16:
+                sub_overlay = annotated.copy()
+                cv2.rectangle(sub_overlay, (sx1, sy1), (sx2, sy2), (10, 10, 10), -1)
+                cv2.rectangle(sub_overlay, (sx1, sy1), (sx2, sy2), (0, 220, 255), 1)
+                cv2.putText(
+                    sub_overlay, sub_disp,
+                    (sx1 + 22, sy2 - 13), cv2.FONT_HERSHEY_SIMPLEX, 0.92, (255, 255, 255), 2
+                )
+                annotated = cv2.addWeighted(sub_overlay, 0.88 * sub_alpha, annotated, 1.0 - 0.88 * sub_alpha, 0)
+
+        cv2.rectangle(annotated, (15, hud_top), (w - 15, h - 10), (20, 20, 20), -1)
+        cv2.rectangle(annotated, (15, hud_top), (w - 15, h - 10), (80, 80, 80), 1)
 
         pred_line = f"Prediksi: {active_pred}"
         if disambig_note:
             pred_line += f"  [{disambig_note}]"
         cv2.putText(
             annotated, pred_line,
-            (28, hud_top + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (0, 255, 255), 2
+            (28, hud_top + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2
+        )
+
+        if self.current_suggestions:
+            sugg_fmt = "  |  ".join(
+                f"[Enter/5Jari] {self.current_suggestions[0]}" if idx == 0 else f"{idx+1}. {w_sugg}"
+                for idx, w_sugg in enumerate(self.current_suggestions)
+            )
+            cv2.putText(
+                annotated, f"Prediksi Kata: {sugg_fmt}",
+                (28, hud_top + 49), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (120, 255, 140), 1
+            )
+        else:
+            cv2.putText(
+                annotated, f"Top-3: {top3_str}",
+                (28, hud_top + 49), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 200, 200), 1
+            )
+
+        sentence = "".join(self.recognized_letters[-34:])
+        cv2.putText(
+            annotated, f"Ejaan: {sentence}|",
+            (28, hud_top + 76), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (255, 255, 255), 2
         )
         cv2.putText(
-            annotated, f"Top-3: {top3_str}",
-            (28, hud_top + 52), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 200, 200), 1
-        )
-        sentence = "".join(self.recognized_letters[-28:])
-        cv2.putText(
-            annotated, f"Kalimat: {sentence}",
-            (28, hud_top + 76), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 1
+            annotated, "Pose: [5-Jari Spread]=Enter/Kirim  |  [ILY Thumb+Telunjuk+Kelingking]=Hapus",
+            (28, hud_top + 98), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (160, 210, 255), 1
         )
         cv2.putText(
-            annotated, "[q] Keluar | [m] Mirror | [Spasi] Spasi/Jeda | [b] Hapus 1 | [c] Clear | [s] Foto",
-            (28, hud_top + 93), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (150, 150, 150), 1
+            annotated, "[q] Keluar | [m] Mirror | [g] PoseCmd | [Spasi] Spasi | [b/Bksp] Hapus | [Enter] Kirim | [c] Clear | [s] Foto",
+            (28, hud_top + 116), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (150, 150, 150), 1
         )
 
         return annotated
@@ -417,7 +600,7 @@ class BisindoPipeline:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
         print(f"\n=== BISINDO Pipeline Berjalan ({source_lbl}) ===")
-        print("Kontrol: [q] Keluar | [m] Mirror | [Spasi] Spasi/Jeda | [b] Hapus 1 | [c] Clear | [s] Foto\n")
+        print("Kontrol: [q] Keluar | [m] Mirror | [g] PoseCmd | [Spasi] Spasi/Jeda | [b/Bksp] Hapus 1 | [Enter] Pilih/Kirim | [c] Clear | [s] Foto\n")
 
         prev_time = time.perf_counter()
         fps = 0.0
@@ -453,16 +636,25 @@ class BisindoPipeline:
                     self.prob_buffer.clear()
                     self.velocity_filter.reset()
                     print(f"Mirror mode: {'ON' if self.mirror_mode else 'OFF'}")
-                elif key == ord('b'):
-                    if self.recognized_letters:
-                        self.recognized_letters.pop()
+                elif key == ord('g'):
+                    self.command_poses_enabled = not self.command_poses_enabled
+                    self._reset_cmd_hold()
+                    print(f"Command Poses (Enter/Backspace): {'ON' if self.command_poses_enabled else 'OFF'}")
+                elif key in (ord('b'), 8):
+                    self._trigger_backspace()
+                elif key in (13, 10):
+                    self._trigger_enter()
                 elif key == ord('c'):
                     self.recognized_letters.clear()
                     self.last_stable_letter = ""
+                    self.stable_letter_frames = 0
+                    self.current_suggestions = []
+                    self.subtitle_text = ""
                     print("Buffer teks dikosongkan.")
                 elif key == ord(' '):
                     if is_webcam:
                         self.recognized_letters.append(" ")
+                        self._update_suggestions()
                     else:
                         paused = not paused
                         print("Jeda" if paused else "Lanjut")

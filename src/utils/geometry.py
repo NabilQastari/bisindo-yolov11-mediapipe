@@ -264,3 +264,61 @@ def disambiguate_bisindo_pair(
 
     return c1, float(p1), None
 
+
+def detect_command_pose(
+    landmarks_left: Optional[List[Tuple[float, float, float]]],
+    landmarks_right: Optional[List[Tuple[float, float, float]]]
+) -> Optional[str]:
+    """
+    Detects dedicated 1-hand command gestures designed to avoid colliding with BISINDO A-Z:
+    - 'ENTER': 1 hand ONLY, open 5 fingers spread wide pointing UP (palm facing camera).
+    - 'BACKSPACE': 1 hand ONLY, 'ILY' pose (thumb + index + pinky upright, middle & ring curled).
+    Returns 'ENTER', 'BACKSPACE', or None.
+    """
+    # Command gestures strictly require ONLY ONE hand visible
+    if (landmarks_left is not None and landmarks_right is not None) or (landmarks_left is None and landmarks_right is None):
+        return None
+
+    lms = landmarks_left if landmarks_left is not None else landmarks_right
+    if not lms or len(lms) < 21:
+        return None
+
+    info = count_extended_fingers(lms)
+    ext = info['extended']
+    ang = info['angles']
+    pts = np.asarray(lms, dtype=np.float32)
+    palm_scale = max(float(np.linalg.norm(pts[9] - pts[0])), 1e-4)
+
+    # 1. ENTER: 5 fingers strictly straight & spread pointing upward
+    if info['total'] == 5:
+        spread = float(np.linalg.norm(pts[8][:2] - pts[20][:2])) / palm_scale
+        fingers_up = (
+            pts[8][1] < pts[0][1] - 0.08
+            and pts[12][1] < pts[0][1] - 0.08
+            and pts[16][1] < pts[0][1] - 0.08
+        )
+        straight_all = (
+            ang['thumb']['ip'] > 140.0
+            and ang['index']['pip'] > 150.0
+            and ang['middle']['pip'] > 150.0
+            and ang['ring']['pip'] > 150.0
+            and ang['pinky']['pip'] > 145.0
+        )
+        if spread > 1.15 and fingers_up and straight_all:
+            return "ENTER"
+
+    # 2. BACKSPACE: ILY pose (thumb + index + pinky upright; middle & ring curled tightly)
+    if (
+        ext['thumb'] and ext['index'] and ext['pinky']
+        and not ext['middle'] and not ext['ring']
+        and ang['index']['pip'] > 150.0
+        and ang['pinky']['pip'] > 148.0
+        and ang['middle']['pip'] < 118.0
+        and ang['ring']['pip'] < 118.0
+        and pts[8][1] < pts[0][1] - 0.05
+        and pts[20][1] < pts[0][1] - 0.03
+    ):
+        return "BACKSPACE"
+
+    return None
+
