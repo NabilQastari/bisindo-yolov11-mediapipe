@@ -97,8 +97,8 @@ class BisindoPipeline:
         self,
         yolo_model_path: Optional[str] = None,
         landmark_weights_path: Optional[str] = None,
-        velocity_threshold: float = 0.40,
-        stability_min_frames: int = 3,
+        velocity_threshold: float = 0.55,
+        stability_min_frames: int = 2,
         static_image_mode: bool = False
     ):
         print("\n[Inisialisasi Pipeline BISINDO Hybrid Ensemble]")
@@ -107,13 +107,14 @@ class BisindoPipeline:
             max_num_hands=2,
             min_detection_confidence=0.25,
             min_presence_confidence=0.25,
-            min_tracking_confidence=0.25
+            min_tracking_confidence=0.25,
+            det_max_width=640
         )
 
         self.velocity_filter = VelocityAwareFilter(
             velocity_threshold=velocity_threshold,
             stability_min_frames=stability_min_frames,
-            smoothing_alpha=0.65
+            smoothing_alpha=0.70
         )
 
         # Load YOLOv11n-cls (preferred) or fallback to legacy detection weights
@@ -148,7 +149,8 @@ class BisindoPipeline:
         else:
             print("PERINGATAN: Bobot Landmark MLP belum ditemukan.")
 
-        self.prob_buffer: deque = deque(maxlen=5)
+        self.prob_buffer: deque = deque(maxlen=3)
+        self.non_stable_streak: int = 0
         self.mirror_mode: bool = False
         self.recognized_letters: List[str] = []
         self.last_stable_letter: str = ""
@@ -229,6 +231,7 @@ class BisindoPipeline:
         roi_sq_preview: Optional[np.ndarray] = None
 
         if is_stable and roi_info['square_box'] is not None:
+            self.non_stable_streak = 0
             for box in roi_info['boxes']:
                 cv2.rectangle(annotated, (box[0], box[1]), (box[2], box[3]), (0, 255, 0), 2)
 
@@ -240,7 +243,7 @@ class BisindoPipeline:
             p_lm = self.landmark_clf.predict_proba(res.landmarks_left, res.landmarks_right) if self.landmark_clf else None
 
             if p_yolo is not None and p_lm is not None:
-                p_fused = 0.60 * p_yolo + 0.40 * p_lm
+                p_fused = 0.50 * p_yolo + 0.50 * p_lm
             elif p_yolo is not None:
                 p_fused = p_yolo
             elif p_lm is not None:
@@ -250,7 +253,10 @@ class BisindoPipeline:
 
             if p_fused is not None:
                 self.prob_buffer.append(p_fused)
-                p_smooth = np.mean(self.prob_buffer, axis=0)
+                # Recency-weighted smoothing so switching poses responds quickly
+                weights = np.arange(1, len(self.prob_buffer) + 1, dtype=np.float32)
+                weights /= weights.sum()
+                p_smooth = np.sum([w_i * p_i for w_i, p_i in zip(weights, self.prob_buffer)], axis=0)
                 prob_dict: Dict[str, float] = {BISINDO_CLASSES[i]: float(p_smooth[i]) for i in range(len(BISINDO_CLASSES))}
 
                 final_letter, final_conf, disambig_note = disambiguate_bisindo_pair(
@@ -264,7 +270,7 @@ class BisindoPipeline:
                     active_pred = f"{final_letter} ({final_conf*100:.0f}%)"
                     if final_letter == self.last_stable_letter:
                         self.stable_letter_frames += 1
-                        if self.stable_letter_frames == 8:
+                        if self.stable_letter_frames == 4:
                             self.recognized_letters.append(final_letter)
                     else:
                         self.last_stable_letter = final_letter
@@ -275,12 +281,16 @@ class BisindoPipeline:
                 active_pred = "SIAP (Model Belum Dimuat)"
 
         elif state == TransitionState.TRANSITION:
-            self.prob_buffer.clear()
+            self.non_stable_streak += 1
+            if self.non_stable_streak >= 2:
+                self.prob_buffer.clear()
             for box in roi_info['boxes']:
                 cv2.rectangle(annotated, (box[0], box[1]), (box[2], box[3]), (0, 165, 255), 1)
             active_pred = "TRANSISI..."
         else:
-            self.prob_buffer.clear()
+            self.non_stable_streak += 1
+            if self.non_stable_streak >= 2:
+                self.prob_buffer.clear()
             active_pred = "MENUNGGU TANGAN"
 
         # 4. Header Bar

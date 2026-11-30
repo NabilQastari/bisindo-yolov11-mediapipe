@@ -107,16 +107,16 @@ E:\Semester 5\C&V\Project Citra\
   - `src/utils/geometry.py`: 3D joint angles, 174-dim Dual-Hand Feature Extractor (`extract_dual_hand_features`), & authentic BISINDO geometric disambiguation (`disambiguate_bisindo_pair` M vs N, B vs F).
   - `src/utils/camera_gui.py`: GUI Tkinter pemilih kamera & sumber input (*live preview*, *Mirror toggle*, *Browse Video/Citra/Folder*).
   - `src/modules/velocity_filter.py`: Velocity-Aware Transition Filter (Anti-ghost recognition).
-  - `src/modules/dual_hand_detector.py`: MediaPipe Tasks HandLandmarker 42 keypoints extractor.
+  - `src/modules/dual_hand_detector.py`: MediaPipe Tasks HandLandmarker 42 keypoints extractor (`det_max_width=640`, label-collision guard, real-time timestamps).
   - `src/modules/landmark_classifier.py`: PyTorch 42-Keypoint Dual-Hand Landmark MLP (`LandmarkMLP` + `LandmarkClassifierWrapper`).
-  - `src/dataset/prep_cls_dataset.py`, `src/dataset/live_sim.py`, & `src/dataset/collector.py`: Stratified classification dataset prep + simulator kondisi webcam live (`flip`, `far`, `blur`, pencahayaan) + webcam calibration collector (`run_collect.bat`).
-  - `src/pipeline.py`: Real-time multi-source Hybrid Ensemble pipeline (`0.60 YOLOv11n-cls + 0.40 Landmark MLP` + Temporal Smoothing + PiP Model ROI HUD).
+  - `src/dataset/prep_cls_dataset.py`, `src/dataset/live_sim.py`, & `src/dataset/collector.py`: Stratified multi-domain dataset prep + simulator kondisi webcam live (`flip`, `far`, `blur`, clutter) + webcam calibration collector (`run_collect.bat`).
+  - `src/pipeline.py`: Real-time multi-source Hybrid Ensemble pipeline (`0.50 YOLOv11n-cls + 0.50 Landmark MLP` + recency-weighted smoothing + PiP Model ROI HUD, **41,2 ms/frame ~24,2 FPS** pada 720p CPU).
   - `src/train_cls.py` & `src/train_landmarks.py`: Training pipeline (`run_train.bat`).
-- [x] Penemuan dataset lokal di `E:\Semester 5\C&V\Dataset\data 1\Citra BISINDO` (26 kelas alfabet A-Z, 312 citra).
-- [x] Upgrade Arsitektur ke Hybrid Ensemble v2.1 (Live-Robustness Training: 1.160 citra YOLO + 13.678 sampel Landmark MLP):
-  - `YOLOv11n-cls` (20 epochs, imgsz=224, `fliplr=0.5`, 260 asli + 900 crop kondisi live): **Val Top-1 = 100,00% (52/52)**, latensi **5,5 ms**, bobot `weights/bisindo_yolov11n_cls_best.pt` (3,2 MB).
-  - `Landmark MLP` (70 epochs, 13.678 sampel dengan mirror handedness swap + deteksi live-sim): **Val Top-1 = 96,08% (49/51)**, bobot `weights/bisindo_landmark_mlp.pt`.
-  - Benchmark Ketahanan Live (`robust_eval`): `flip` **44% → 100%**, `far+flip` **38% → 88%**, `far` **81% → 88%**, `bright` **98% → 100%**, `motion blur` **100%** (LM **90% → 100%**).
+- [x] Penggabungan Dataset Multi-Subjek di Drive E:: `Citra BISINDO` (312 citra) + `Binus BISINDO` (`data/raw/binus_bisindo`, 520 foto webcam kamar nyata).
+- [x] Upgrade Arsitektur ke Hybrid Ensemble v2.2 (Multi-Domain Training: **1.951 citra YOLO** + **16.948 sampel Landmark MLP**, **156 citra validasi**):
+  - `YOLOv11n-cls` (18 epochs, imgsz=224, `fliplr=0.5`): **Val Top-1 = 99,4% (155/156)**, latensi **5,1 ms**, bobot `weights/bisindo_yolov11n_cls_best.pt` (3,2 MB).
+  - `Landmark MLP` (75 epochs, 16.948 sampel lintas-subjek + mirror/swap augmentation): **Val Top-1 = 96,75% (149/154)**, bobot `weights/bisindo_landmark_mlp.pt`.
+  - Evaluasi Lintas-Domain: `base_orig` **100,0% (52/52)**, `binus_orig` (webcam nyata) **99,0% (103/104)**, `binus_flip` **99,0% (103/104)**, throughput end-to-end 720p CPU **41,2 ms/frame (~24,2 FPS)**.
 - [x] Dokumentasi Lengkap Laporan Eksperimen & Plot Kurva: `brain/04_Implementation/Training_Report_YOLOv11n.md`.
 - [x] Validasi Pengujian Real-Time Webcam (Single-Hand & Dual-Hand 42 Keypoints berhasil diuji pada Webcam 3): `brain/04_Implementation/Realtime_Testing_Report.md`.
 

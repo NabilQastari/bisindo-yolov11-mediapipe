@@ -32,14 +32,43 @@ def _motion_kernel(length: int, angle_deg: float) -> np.ndarray:
     return k / s if s > 0 else k
 
 
+def _random_clutter_bg(h: int, w: int, rng: np.random.Generator) -> np.ndarray:
+    """Generates synthetic indoor clutter (gradients + random geometric shapes)."""
+    low = rng.integers(25, 225, (6, 8, 3), dtype=np.uint8)
+    bg = cv2.resize(low, (w, h), interpolation=cv2.INTER_LINEAR)
+    for _ in range(int(rng.integers(3, 8))):
+        col = tuple(int(c) for c in rng.integers(20, 230, size=3))
+        if rng.random() < 0.5:
+            x1, y1 = int(rng.integers(0, w)), int(rng.integers(0, h))
+            x2, y2 = int(rng.integers(0, w)), int(rng.integers(0, h))
+            cv2.rectangle(bg, (min(x1, x2), min(y1, y2)), (max(x1, x2), max(y1, y2)), col, -1)
+        else:
+            cx, cy = int(rng.integers(0, w)), int(rng.integers(0, h))
+            rad = int(rng.integers(20, max(25, min(h, w) // 3)))
+            cv2.circle(bg, (cx, cy), rad, col, -1)
+    return cv2.GaussianBlur(bg, (7, 7), 0)
+
+
 def make_live_variant(img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Returns a webcam-like variant (usually 1280x720) of a close-up dataset image."""
+    """Returns a webcam-like variant of a dataset image (supports both close-up and 16:9 webcam)."""
     out = img
     if rng.random() < 0.5:
         out = cv2.flip(out, 1)
 
-    if rng.random() < 0.20:
-        frame = out.copy()  # near / close-up framing, same as dataset
+    oh, ow = out.shape[:2]
+    is_closeup = (abs(ow - oh) <= max(ow, oh) * 0.12)
+
+    # On close-up plain-shirt shots, optionally replace flat background with room-like clutter
+    if is_closeup and rng.random() < 0.45:
+        ycrcb = cv2.cvtColor(out, cv2.COLOR_BGR2YCrCb)
+        skin = cv2.inRange(ycrcb, (0, 132, 77), (255, 178, 130))
+        skin = cv2.dilate(skin, np.ones((19, 19), np.uint8), iterations=2)
+        alpha_m = cv2.GaussianBlur(skin, (21, 21), 0)[..., None].astype(np.float32) / 255.0
+        bg = _random_clutter_bg(oh, ow, rng).astype(np.float32)
+        out = np.clip(out.astype(np.float32) * alpha_m + bg * (1.0 - alpha_m), 0, 255).astype(np.uint8)
+
+    if not is_closeup or rng.random() < 0.25:
+        frame = out.copy()
     else:
         side = int(rng.uniform(260, 640))
         border = np.concatenate([out[0], out[-1], out[:, 0], out[:, -1]]).reshape(-1, 3).mean(0)

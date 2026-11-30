@@ -40,7 +40,8 @@ def _augment_raw_landmarks(
         valid_pts.append(np.asarray(lms_right, dtype=np.float32))
 
     # Mirror augmentation: horizontal flip swaps left/right hand slots and mirrors x
-    if rng.random() < 0.5:
+    r_flip = rng.random()
+    if r_flip < 0.5:
         def _mirror(lms):
             return None if lms is None else [(1.0 - x, y, z) for (x, y, z) in lms]
         lms_left, lms_right = _mirror(lms_right), _mirror(lms_left)
@@ -49,6 +50,9 @@ def _augment_raw_landmarks(
             valid_pts.append(np.asarray(lms_left, dtype=np.float32))
         if lms_right:
             valid_pts.append(np.asarray(lms_right, dtype=np.float32))
+    elif lms_left is not None and lms_right is not None and r_flip < 0.56:
+        # Occasional pure handedness swap (guards against MediaPipe L/R swap on overlapping hands)
+        lms_left, lms_right = lms_right, lms_left
 
     all_pts = np.concatenate(valid_pts, axis=0)
     centroid = np.mean(all_pts, axis=0)
@@ -83,10 +87,10 @@ def _augment_raw_landmarks(
 def train_landmark_classifier(
     manifest_path: str = str(PROJECT_ROOT / "data" / "bisindo_cls" / "split_manifest.json"),
     weights_out: str = str(PROJECT_ROOT / "weights" / "bisindo_landmark_mlp.pt"),
-    augment_factor: int = 25,
-    live_variants: int = 8,
-    live_synthetic_aug: int = 3,
-    epochs: int = 70,
+    augment_factor: int = 16,
+    live_variants: int = 3,
+    live_synthetic_aug: int = 2,
+    epochs: int = 75,
     seed: int = 42
 ):
     random.seed(seed)

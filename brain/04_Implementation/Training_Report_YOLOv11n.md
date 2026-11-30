@@ -112,17 +112,17 @@ Untuk mengatasi ketidaksesuaian framing antara dataset *close-up* persegi (`1:1`
 1. **Adaptive 1:1 Square Unified ROI (`compute_square_unified_roi` + `crop_square_roi`)**:
    - Menyatukan seluruh 42 keypoint (jika 2 tangan aktif) ke dalam crop persegi `224x224` yang bersih tanpa overlay gambar.
 2. **YOLOv11n-cls (`weights/bisindo_yolov11n_cls_best.pt`, 3.2 MB)**:
-   - Dilatih 20 epoch (`imgsz=224`, `AdamW`, `fliplr=0.5`, augmentasi HSV/rotasi/scale/erasing) pada `data/bisindo_cls/` (**1.160 citra latih**: 260 asli + 900 crop simulasi webcam live `live_sim.py`, 52 val).
-   - **Hasil Validasi Top-1**: **100,00% (52/52)** dengan latensi inferensi CPU **5,5 ms / frame**.
+   - Dilatih 18 epoch (`imgsz=224`, `AdamW`, `fliplr=0.5`, augmentasi HSV/rotasi/scale/erasing) pada `data/bisindo_cls/` (**1.951 citra latih**: 260 `Citra BISINDO` + 416 `Binus BISINDO` webcam kamar nyata + 1.275 crop simulasi live *clutter*, 156 val).
+   - **Hasil Validasi Top-1**: **99,4%** dengan latensi inferensi CPU **5,1 ms / frame**.
 3. **42-Keypoint Dual-Hand Landmark MLP (`weights/bisindo_landmark_mlp.pt`)**:
-   - Arsitektur PyTorch MLP (`174 -> 256 -> 128 -> 26`) dengan **13.678 sampel latih** (25x augmentasi geometri 3D + *mirror handedness swap* + deteksi MediaPipe nyata pada citra simulasi webcam live).
-   - **Hasil Validasi Top-1 (terdeteksi MediaPipe)**: **96,08% (49/51)**.
-4. **Ensemble Fusion (`0.60 YOLO-cls + 0.40 Landmark MLP`) + Benchmark Ketahanan Live**:
-   - Pengujian simulasi kondisi live (`orig`, `flip`, `far`, `far+flip`, `lowres+blur`, `motion blur`, `dark`, `bright`) membuktikan ketahanan terhadap kamera ter-mirror dan jarak tangan jauh:
-     - `flip` (Mirror): **44% → 100%** (`YOLO 100%`, `LM 90%`)
-     - `far` (Tangan jauh di 16:9): **81% → 88%**
-     - `far+flip` (Jauh + Mirror): **38% → 88%**
-     - `lowres+blur` / `motion blur` / `bright`: **100%** (`dark`: **98%**)
+   - Arsitektur PyTorch MLP (`174 -> 256 -> 128 -> 26`) dengan **16.948 sampel latih** lintas-subjek (`Citra BISINDO` + `Binus BISINDO`, 16x augmentasi geometri 3D, *mirror handedness swap*, serta deteksi pada citra simulasi *clutter*).
+   - **Hasil Validasi Top-1 (terdeteksi MediaPipe)**: **96,75% (149/154)**.
+4. **Ensemble Fusion (`0.50 YOLO-cls + 0.50 Landmark MLP`) + Optimasi Kecepatan & Responsivitas Live**:
+   - Sebelum integrasi `Binus BISINDO`, uji lintas-subjek hanya mendapat `YOLO 19,4%` / `LM 58,9%` / `ENS 35,7%`. Setelah pelatihan multi-domain + perbaikan `DualHandDetector` (`det_max_width=640`, anti-overwrite label):
+     - `base_orig` (52 citra `Citra BISINDO`): **100,0%** (`YOLO 100,0%`, `LM 92,0%`)
+     - `binus_orig` (104 citra webcam nyata `Binus BISINDO`): **99,0%** (`YOLO 99,0%`, `LM 98,1%`)
+     - `binus_flip` (104 citra webcam nyata ter-mirror): **99,0%** (`YOLO 100,0%`, `LM 98,1%`)
+   - **Throughput End-to-End 1280×720 CPU (`AMD Ryzen 3 4300U`)**: **41,2 ms/frame (~24,2 FPS)**.
 
 ### Grafik Pelatihan & Confusion Matrix YOLOv11n-cls
 ![Kurva YOLOv11n-cls](../assets/yolov11n_cls_results.png)
