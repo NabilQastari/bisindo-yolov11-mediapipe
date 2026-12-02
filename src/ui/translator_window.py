@@ -77,6 +77,8 @@ class _CommandHoldStrip(QFrame):
     def update_state(
         self,
         cmd_hold: Optional[Tuple[str, float]],
+        letter_hold: Optional[Tuple[str, float]],
+        lockout: bool,
         toast_text: str,
         toast_alpha: float,
         paused: bool,
@@ -88,6 +90,16 @@ class _CommandHoldStrip(QFrame):
             lbl = "Menahan pose Enter / Kirim" if cmd_name == "ENTER" else "Menahan pose Hapus 1 huruf"
             self.lbl.setText(lbl)
             self.bar.set_progress(ratio, color)
+            self.bar.setVisible(True)
+        elif lockout:
+            self.bar.setVisible(False)
+            self.dot.set_color(Tokens.ACCENT_WARNING)
+            self.lbl.setText("Lepas pose perintah...")
+        elif letter_hold is not None:
+            ch, ratio = letter_hold
+            self.dot.set_color(Tokens.ACCENT_INFO)
+            self.lbl.setText(f"Menahan huruf {ch}")
+            self.bar.set_progress(ratio, Tokens.ACCENT_INFO)
             self.bar.setVisible(True)
         elif toast_text and toast_alpha > 0.05:
             self.bar.setVisible(False)
@@ -313,11 +325,17 @@ class BisindoInstrumentWindow(FloatingCardWindow):
         self.sugg_row.addWidget(self.sugg_placeholder)
         right_col.addLayout(self.sugg_row)
 
+        self.enter_hint_lbl = QLabel("5-Jari / Enter: eja huruf untuk saran atau kirim", right_wrap)
+        self.enter_hint_lbl.setFont(make_ui_font(11, 400))
+        self.enter_hint_lbl.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+        right_col.addWidget(self.enter_hint_lbl)
+
         # Edit / Commit Action Row
         edit_row = QHBoxLayout()
         edit_row.setContentsMargins(0, 0, 0, 0)
         edit_row.setSpacing(6)
 
+        self.enter_btn: Optional[QuietButton] = None
         if self.is_image_mode:
             prev_btn = QuietButton("Sebelumnya", "secondary", "P", right_wrap)
             prev_btn.clicked.connect(self._prev_image)
@@ -330,11 +348,11 @@ class BisindoInstrumentWindow(FloatingCardWindow):
             sp_btn.clicked.connect(self._on_space_action)
             bk_btn = QuietButton("Hapus", "secondary", "Bksp", right_wrap)
             bk_btn.clicked.connect(self._on_backspace)
-            en_btn = QuietButton("Kirim", "primary", "Enter", right_wrap)
-            en_btn.clicked.connect(self._on_enter)
+            self.enter_btn = QuietButton("Kirim", "primary", "Enter", right_wrap)
+            self.enter_btn.clicked.connect(self._on_enter)
             edit_row.addWidget(sp_btn)
             edit_row.addWidget(bk_btn)
-            edit_row.addWidget(en_btn, 1)
+            edit_row.addWidget(self.enter_btn, 1)
         right_col.addLayout(edit_row)
 
         # 2c. Tactile Toggles & Secondary Utility Row
@@ -591,9 +609,29 @@ class BisindoInstrumentWindow(FloatingCardWindow):
             if (toast_txt and now < self.pipeline.toast_until)
             else 0.0
         )
+        # Update live dynamic Enter action clarity label + button text
+        enter_kind, enter_target = self.pipeline._get_enter_action_summary()
+        if enter_kind == "complete" and enter_target:
+            self.enter_hint_lbl.setText(f"5-Jari / Enter: lengkapi -> {enter_target}")
+            self.enter_hint_lbl.setStyleSheet(f"color: {Tokens.ACCENT_INFO}; background: transparent;")
+            if self.enter_btn is not None:
+                self.enter_btn.set_button_text(f"Pilih {enter_target[:10]}")
+        elif enter_kind == "submit":
+            self.enter_hint_lbl.setText("5-Jari / Enter: kirim kalimat ke subtitle")
+            self.enter_hint_lbl.setStyleSheet(f"color: {Tokens.ACCENT_POSITIVE}; background: transparent;")
+            if self.enter_btn is not None:
+                self.enter_btn.set_button_text("Kirim")
+        else:
+            self.enter_hint_lbl.setText("5-Jari / Enter: eja huruf untuk saran atau kirim")
+            self.enter_hint_lbl.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+            if self.enter_btn is not None:
+                self.enter_btn.set_button_text("Kirim")
+
         self.viewport.set_subtitle(sub_txt if sub_alpha > 0.0 else "", sub_alpha)
         self.cmd_strip.update_state(
             t.get("cmd_hold"),
+            t.get("letter_hold"),
+            bool(t.get("lockout", False)),
             toast_txt if toast_alpha > 0.0 else "",
             toast_alpha,
             self.paused,

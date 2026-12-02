@@ -289,34 +289,34 @@ def detect_command_pose(
     pts = np.asarray(lms, dtype=np.float32)
     palm_scale = max(float(np.linalg.norm(pts[9] - pts[0])), 1e-4)
 
-    # 1. ENTER: 5 fingers strictly straight & spread pointing upward
+    # 1. ENTER: 5 fingers spread wide pointing upward
     if info['total'] == 5:
         spread = float(np.linalg.norm(pts[8][:2] - pts[20][:2])) / palm_scale
         fingers_up = (
-            pts[8][1] < pts[0][1] - 0.08
-            and pts[12][1] < pts[0][1] - 0.08
-            and pts[16][1] < pts[0][1] - 0.08
+            pts[8][1] < pts[0][1] - 0.06
+            and pts[12][1] < pts[0][1] - 0.06
+            and pts[16][1] < pts[0][1] - 0.06
         )
         straight_all = (
-            ang['thumb']['ip'] > 140.0
-            and ang['index']['pip'] > 150.0
-            and ang['middle']['pip'] > 150.0
-            and ang['ring']['pip'] > 150.0
-            and ang['pinky']['pip'] > 145.0
+            ang['thumb']['ip'] > 135.0
+            and ang['index']['pip'] > 144.0
+            and ang['middle']['pip'] > 144.0
+            and ang['ring']['pip'] > 144.0
+            and ang['pinky']['pip'] > 140.0
         )
-        if spread > 1.15 and fingers_up and straight_all:
+        if spread > 1.05 and fingers_up and straight_all:
             return "ENTER"
 
-    # 2. BACKSPACE: ILY pose (thumb + index + pinky upright; middle & ring curled tightly)
+    # 2. BACKSPACE: ILY pose (thumb + index + pinky upright; middle & ring curled)
     if (
         ext['thumb'] and ext['index'] and ext['pinky']
         and not ext['middle'] and not ext['ring']
-        and ang['index']['pip'] > 150.0
-        and ang['pinky']['pip'] > 148.0
-        and ang['middle']['pip'] < 118.0
-        and ang['ring']['pip'] < 118.0
-        and pts[8][1] < pts[0][1] - 0.05
-        and pts[20][1] < pts[0][1] - 0.03
+        and ang['index']['pip'] > 142.0
+        and ang['pinky']['pip'] > 138.0
+        and ang['middle']['pip'] < 126.0
+        and ang['ring']['pip'] < 126.0
+        and pts[8][1] < pts[0][1] - 0.04
+        and pts[20][1] < pts[0][1] - 0.02
     ):
         return "BACKSPACE"
 

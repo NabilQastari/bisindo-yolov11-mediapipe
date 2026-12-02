@@ -20,7 +20,7 @@ import time
 import argparse
 from collections import deque
 from pathlib import Path
-from typing import Optional, List, Union, Dict
+from typing import Optional, List, Union, Dict, Tuple
 import cv2
 import numpy as np
 
@@ -94,28 +94,34 @@ def interactive_select_source() -> Union[int, str]:
 
 
 class BisindoPipeline:
+    LETTER_CONF_THRESHOLD = 0.58
+    LETTER_MARGIN_THRESHOLD = 0.16
+    LETTER_HOLD_FRAMES = 6
+
     def __init__(
         self,
         yolo_model_path: Optional[str] = None,
         landmark_weights_path: Optional[str] = None,
-        velocity_threshold: float = 0.55,
-        stability_min_frames: int = 2,
+        velocity_threshold: float = 0.28,
+        stability_min_frames: int = 3,
         static_image_mode: bool = False
     ):
         print("\n[Inisialisasi Pipeline BISINDO Hybrid Ensemble]")
         self.detector = DualHandDetector(
             static_image_mode=static_image_mode,
             max_num_hands=2,
-            min_detection_confidence=0.25,
-            min_presence_confidence=0.25,
-            min_tracking_confidence=0.25,
-            det_max_width=640
+            min_detection_confidence=0.25 if static_image_mode else 0.45,
+            min_presence_confidence=0.25 if static_image_mode else 0.45,
+            min_tracking_confidence=0.25 if static_image_mode else 0.35,
+            det_max_width=640,
+            reject_face_overlap=not static_image_mode,
         )
 
         self.velocity_filter = VelocityAwareFilter(
             velocity_threshold=velocity_threshold,
+            finger_velocity_threshold=1.35,
             stability_min_frames=stability_min_frames,
-            smoothing_alpha=0.70
+            smoothing_alpha=0.65
         )
 
         # Load YOLOv11n-cls (preferred) or fallback to legacy detection weights
@@ -164,6 +170,7 @@ class BisindoPipeline:
         self.cmd_hold_name: str = ""
         self.cmd_hold_count: int = 0
         self.cmd_cooldown: int = 0
+        self.post_cmd_lockout: int = 0
         self.subtitle_text: str = ""
         self.subtitle_until: float = 0.0
         self.toast_text: str = ""
@@ -194,8 +201,9 @@ class BisindoPipeline:
         self.last_stable_letter = ""
         self.stable_letter_frames = 0
         self.prob_buffer.clear()
+        self.post_cmd_lockout = 20
         self._update_suggestions()
-        self._show_toast("<- Hapus 1 huruf", duration=1.3)
+        self._show_toast("Hapus 1 huruf", duration=1.3)
         return True
 
     def accept_suggestion(self, word: str) -> bool:
@@ -210,9 +218,22 @@ class BisindoPipeline:
         self.last_stable_letter = ""
         self.stable_letter_frames = 0
         self.prob_buffer.clear()
+        self.post_cmd_lockout = 20
         self._update_suggestions()
         self._show_toast(f"+ {word}", duration=1.6)
         return True
+
+    def _get_enter_action_summary(self) -> Tuple[str, Optional[str]]:
+        """Returns ('complete', WORD), ('submit', sentence), or ('idle', None)."""
+        draft = "".join(self.recognized_letters)
+        if not draft.strip():
+            return ("idle", None)
+        if not draft.endswith(" "):
+            last_tok = draft.split(" ")[-1]
+            suggs = self.word_predictor.suggest(last_tok, top_k=3)
+            if suggs and suggs[0] != last_tok:
+                return ("complete", suggs[0])
+        return ("submit", " ".join(draft.strip().split()))
 
     def _trigger_enter(self) -> bool:
         draft = "".join(self.recognized_letters)
@@ -233,6 +254,7 @@ class BisindoPipeline:
                 self.last_stable_letter = ""
                 self.stable_letter_frames = 0
                 self.prob_buffer.clear()
+                self.post_cmd_lockout = 20
                 self._update_suggestions()
                 self._show_toast(f"+ {completed}", duration=1.6)
                 return True
@@ -247,6 +269,7 @@ class BisindoPipeline:
         self.last_stable_letter = ""
         self.stable_letter_frames = 0
         self.prob_buffer.clear()
+        self.post_cmd_lockout = 20
         self.current_suggestions = []
         self._show_toast("Kalimat dikirim ke subtitle", duration=1.8)
         return True
@@ -307,7 +330,12 @@ class BisindoPipeline:
             is_stable = has_hand
             speed = 0.0
         else:
-            vel_res = self.velocity_filter.update(res.wrist_left, res.wrist_right)
+            vel_res = self.velocity_filter.update(
+                res.wrist_left,
+                res.wrist_right,
+                landmarks_left=res.landmarks_left,
+                landmarks_right=res.landmarks_right,
+            )
             state = vel_res['state']
             is_stable = vel_res['is_stable']
             speed = vel_res['max_speed']
@@ -323,6 +351,8 @@ class BisindoPipeline:
 
         if self.cmd_cooldown > 0:
             self.cmd_cooldown -= 1
+        if self.post_cmd_lockout > 0:
+            self.post_cmd_lockout -= 1
 
         active_pred = "-"
         top3_str = "-"
@@ -332,6 +362,7 @@ class BisindoPipeline:
         disambig_note: Optional[str] = None
         roi_sq_preview: Optional[np.ndarray] = None
         cmd_status_bar: Optional[tuple] = None
+        letter_hold_bar: Optional[tuple] = None
 
         if is_stable and roi_info['square_box'] is not None:
             self.non_stable_streak = 0
@@ -350,6 +381,8 @@ class BisindoPipeline:
 
             if cmd is not None:
                 self.prob_buffer.clear()
+                self.last_stable_letter = ""
+                self.stable_letter_frames = 0
                 if self.cmd_cooldown > 0:
                     active_pred = f"JEDA POSE ({cmd})..."
                     self._reset_cmd_hold()
@@ -360,7 +393,7 @@ class BisindoPipeline:
                         self.cmd_hold_name = cmd
                         self.cmd_hold_count = 1
 
-                    req_frames = 5 if cmd == "ENTER" else 4
+                    req_frames = 4
                     ratio = min(1.0, self.cmd_hold_count / float(req_frames))
                     cmd_status_bar = (cmd, ratio)
                     active_pred = f"POSE PERINTAH: {cmd} ({int(ratio * 100)}%)"
@@ -371,7 +404,14 @@ class BisindoPipeline:
                         elif cmd == "ENTER":
                             self._trigger_enter()
                         self._reset_cmd_hold()
-                        self.cmd_cooldown = 12
+                        self.cmd_cooldown = 14
+            elif self.post_cmd_lockout > 0:
+                # Lock out letter recognition briefly while user relaxes command gesture
+                self._reset_cmd_hold()
+                self.prob_buffer.clear()
+                self.last_stable_letter = ""
+                self.stable_letter_frames = 0
+                active_pred = "LEPAS POSE..."
             else:
                 self._reset_cmd_hold()
                 p_yolo = self._predict_yolo_probs(clean_frame, roi_sq)
@@ -403,40 +443,58 @@ class BisindoPipeline:
                     top3_str = " | ".join(f"{c}:{p*100:.0f}%" for c, p in top3)
                     pred_letter = final_letter
                     pred_conf = final_conf
+                    top2_conf = float(top3[1][1]) if len(top3) >= 2 else 0.0
+                    margin = float(final_conf - top2_conf)
 
-                    if final_conf >= 0.35:
+                    if final_conf >= self.LETTER_CONF_THRESHOLD and (
+                        margin >= self.LETTER_MARGIN_THRESHOLD or disambig_note is not None
+                    ):
                         active_pred = f"{final_letter} ({final_conf*100:.0f}%)"
                         if final_letter == self.last_stable_letter:
                             self.stable_letter_frames += 1
-                            if self.stable_letter_frames == 4:
+                            if self.stable_letter_frames < self.LETTER_HOLD_FRAMES:
+                                letter_hold_bar = (
+                                    final_letter,
+                                    self.stable_letter_frames / float(self.LETTER_HOLD_FRAMES),
+                                )
+                            elif self.stable_letter_frames == self.LETTER_HOLD_FRAMES:
                                 self.recognized_letters.append(final_letter)
                                 self._update_suggestions()
                         else:
                             self.last_stable_letter = final_letter
                             self.stable_letter_frames = 1
+                            letter_hold_bar = (final_letter, 1.0 / float(self.LETTER_HOLD_FRAMES))
                     else:
+                        self.last_stable_letter = ""
+                        self.stable_letter_frames = 0
                         active_pred = f"Kurang Jelas ({final_letter} {final_conf*100:.0f}%)"
                 else:
                     active_pred = "SIAP (Model Belum Dimuat)"
 
         elif state == TransitionState.TRANSITION:
             self._reset_cmd_hold()
+            self.last_stable_letter = ""
+            self.stable_letter_frames = 0
             self.non_stable_streak += 1
-            if self.non_stable_streak >= 2:
+            if self.non_stable_streak >= 1:
                 self.prob_buffer.clear()
             for box in roi_info['boxes']:
                 cv2.rectangle(annotated, (box[0], box[1]), (box[2], box[3]), (0, 165, 255), 1)
             active_pred = "TRANSISI..."
         else:
             self._reset_cmd_hold()
+            self.last_stable_letter = ""
+            self.stable_letter_frames = 0
+            self.post_cmd_lockout = 0
             self.non_stable_streak += 1
-            if self.non_stable_streak >= 2:
+            if self.non_stable_streak >= 1:
                 self.prob_buffer.clear()
             active_pred = "MENUNGGU TANGAN"
 
         now = time.perf_counter()
         sub_alpha = min(1.0, (self.subtitle_until - now) / 1.2) if (self.subtitle_text and now < self.subtitle_until) else 0.0
         toast_alpha = min(1.0, (self.toast_until - now) / 0.5) if (self.toast_text and now < self.toast_until) else 0.0
+        enter_kind, enter_target = self._get_enter_action_summary()
         self.last_telemetry = {
             "letter": pred_letter,
             "conf": float(pred_conf),
@@ -446,6 +504,9 @@ class BisindoPipeline:
             "roi_mode": roi_info["mode"],
             "disambig_note": disambig_note,
             "cmd_hold": cmd_status_bar,
+            "letter_hold": letter_hold_bar,
+            "lockout": self.post_cmd_lockout > 0,
+            "enter_action": (enter_kind, enter_target),
             "draft_text": "".join(self.recognized_letters),
             "suggestions": list(self.current_suggestions),
             "subtitle_text": self.subtitle_text if sub_alpha > 0.0 else "",
