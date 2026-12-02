@@ -168,6 +168,7 @@ class BisindoPipeline:
         self.subtitle_until: float = 0.0
         self.toast_text: str = ""
         self.toast_until: float = 0.0
+        self.last_telemetry: Dict[str, object] = {}
 
     def _show_toast(self, text: str, duration: float = 1.6) -> None:
         self.toast_text = text
@@ -195,6 +196,22 @@ class BisindoPipeline:
         self.prob_buffer.clear()
         self._update_suggestions()
         self._show_toast("<- Hapus 1 huruf", duration=1.3)
+        return True
+
+    def accept_suggestion(self, word: str) -> bool:
+        """Accepts a clicked word prediction into the active draft buffer."""
+        draft = "".join(self.recognized_letters)
+        if not draft or draft.endswith(" "):
+            return False
+        parts = draft.split(" ")
+        parts[-1] = word
+        self.recognized_letters = list(" ".join(parts) + " ")
+        self.word_predictor.learn_word(word)
+        self.last_stable_letter = ""
+        self.stable_letter_frames = 0
+        self.prob_buffer.clear()
+        self._update_suggestions()
+        self._show_toast(f"+ {word}", duration=1.6)
         return True
 
     def _trigger_enter(self) -> bool:
@@ -231,7 +248,7 @@ class BisindoPipeline:
         self.stable_letter_frames = 0
         self.prob_buffer.clear()
         self.current_suggestions = []
-        self._show_toast("TERKIRIM -> Subtitle", duration=1.8)
+        self._show_toast("Kalimat dikirim ke subtitle", duration=1.8)
         return True
 
     def _predict_yolo_probs(self, clean_frame: np.ndarray, roi_sq: np.ndarray) -> Optional[np.ndarray]:
@@ -270,11 +287,12 @@ class BisindoPipeline:
         frame: np.ndarray,
         fps: float,
         source_label: str = "",
-        bypass_velocity_filter: bool = False
+        bypass_velocity_filter: bool = False,
+        render_hud: bool = True
     ) -> np.ndarray:
         """
         Processes a clean frame through MediaPipe, Velocity Filter, Square Unified ROI,
-        and Hybrid Ensemble (YOLOv11n-cls + Landmark MLP) and renders HUD on a separate copy.
+        and Hybrid Ensemble (YOLOv11n-cls + Landmark MLP) and optionally renders OpenCV HUD.
         """
         clean_frame = frame.copy()
         h, w = clean_frame.shape[:2]
@@ -308,6 +326,9 @@ class BisindoPipeline:
 
         active_pred = "-"
         top3_str = "-"
+        top3_list: List[tuple] = []
+        pred_letter = "-"
+        pred_conf = 0.0
         disambig_note: Optional[str] = None
         roi_sq_preview: Optional[np.ndarray] = None
         cmd_status_bar: Optional[tuple] = None
@@ -378,7 +399,10 @@ class BisindoPipeline:
                     )
 
                     top3 = sorted(prob_dict.items(), key=lambda kv: kv[1], reverse=True)[:3]
+                    top3_list = top3
                     top3_str = " | ".join(f"{c}:{p*100:.0f}%" for c, p in top3)
+                    pred_letter = final_letter
+                    pred_conf = final_conf
 
                     if final_conf >= 0.35:
                         active_pred = f"{final_letter} ({final_conf*100:.0f}%)"
@@ -410,7 +434,30 @@ class BisindoPipeline:
                 self.prob_buffer.clear()
             active_pred = "MENUNGGU TANGAN"
 
-        # 4. Header Bar
+        now = time.perf_counter()
+        sub_alpha = min(1.0, (self.subtitle_until - now) / 1.2) if (self.subtitle_text and now < self.subtitle_until) else 0.0
+        toast_alpha = min(1.0, (self.toast_until - now) / 0.5) if (self.toast_text and now < self.toast_until) else 0.0
+        self.last_telemetry = {
+            "letter": pred_letter,
+            "conf": float(pred_conf),
+            "top3": list(top3_list),
+            "state": state.name,
+            "speed": float(speed),
+            "roi_mode": roi_info["mode"],
+            "disambig_note": disambig_note,
+            "cmd_hold": cmd_status_bar,
+            "draft_text": "".join(self.recognized_letters),
+            "suggestions": list(self.current_suggestions),
+            "subtitle_text": self.subtitle_text if sub_alpha > 0.0 else "",
+            "subtitle_alpha": float(sub_alpha),
+            "toast_text": self.toast_text if toast_alpha > 0.0 else "",
+            "toast_alpha": float(toast_alpha),
+        }
+
+        if not render_hud:
+            return annotated
+
+        # 4. Header Bar (CLI/Headless OpenCV HUD)
         cv2.rectangle(annotated, (0, 0), (w, 65), (25, 25, 25), -1)
         mirror_lbl = " [MIRROR]" if self.mirror_mode else ""
         cmd_lbl = "ON" if self.command_poses_enabled else "OFF"
@@ -533,8 +580,12 @@ class BisindoPipeline:
 
         return annotated
 
-    def run(self, source: Union[int, str]):
-        """Runs the pipeline on the specified source."""
+    def run(self, source: Union[int, str], use_qt_ui: bool = True):
+        """Runs the pipeline on the specified source (Quiet Graphite Desktop UI or OpenCV CLI)."""
+        if use_qt_ui:
+            from src.ui.translator_window import launch_translator_window
+            launch_translator_window(self, source)
+            return
         is_image = False
         image_files: List[Path] = []
         image_idx = 0
@@ -706,4 +757,4 @@ if __name__ == "__main__":
         static_image_mode=is_static
     )
     pipeline.mirror_mode = initial_mirror
-    pipeline.run(source=chosen_source)
+    pipeline.run(source=chosen_source, use_qt_ui=not args.cli)

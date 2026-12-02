@@ -1,0 +1,713 @@
+"""
+translator_window.py: Quiet Graphite Instrument desktop window for the
+real-time BISINDO hybrid translator pipeline (PySide6).
+
+Replaces the bare OpenCV window with a calm, borderless, tactile instrument UI
+featuring a recessed live camera viewport, live subtitle fade overlay,
+active prediction & Top-3 telemetry, clickable word predictions, command-pose
+hold progress bar, and a collapsed-by-default shortcuts accordion.
+"""
+
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.ui.components import (
+    CalmStatusDot,
+    DraggableHeaderBar,
+    FloatingCardWindow,
+    KeycapBadge,
+    QuietAccordion,
+    QuietButton,
+    QuietToggleSwitch,
+    QuietViewport,
+    QuietWindowButton,
+    RecessedWell,
+)
+from src.ui.graphite_theme import Tokens, make_mono_font, make_ui_font
+
+
+class _CommandHoldStrip(QFrame):
+    """Subtle #202025 bottom-left strip displaying command hold progress or status."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedHeight(36)
+        self.setStyleSheet(
+            f"""
+            QFrame {{
+                background: {Tokens.ACCORDION_HDR};
+                border-radius: {Tokens.RADIUS_WELL}px;
+                border: none;
+            }}
+            """
+        )
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 0, 12, 0)
+        lay.setSpacing(10)
+
+        self.dot = CalmStatusDot(Tokens.TEXT_MUTED, self)
+        self.lbl = QLabel("Tahan pose huruf stabil untuk mengeja", self)
+        self.lbl.setFont(make_ui_font(12, 400))
+        self.lbl.setStyleSheet(f"color: {Tokens.TEXT_SECONDARY}; background: transparent;")
+
+        self.bar = _FlatProgressWell(self)
+        self.bar.setFixedWidth(136)
+        self.bar.setVisible(False)
+
+        lay.addWidget(self.dot)
+        lay.addWidget(self.lbl, 1)
+        lay.addWidget(self.bar)
+
+    def update_state(
+        self,
+        cmd_hold: Optional[Tuple[str, float]],
+        toast_text: str,
+        toast_alpha: float,
+        paused: bool,
+    ) -> None:
+        if cmd_hold is not None:
+            cmd_name, ratio = cmd_hold
+            color = Tokens.ACCENT_POSITIVE if cmd_name == "ENTER" else Tokens.ACCENT_INFO
+            self.dot.set_color(color)
+            lbl = "Menahan pose Enter / Kirim" if cmd_name == "ENTER" else "Menahan pose Hapus 1 huruf"
+            self.lbl.setText(lbl)
+            self.bar.set_progress(ratio, color)
+            self.bar.setVisible(True)
+        elif toast_text and toast_alpha > 0.05:
+            self.bar.setVisible(False)
+            self.dot.set_color(Tokens.ACCENT_POSITIVE)
+            self.lbl.setText(toast_text)
+        elif paused:
+            self.bar.setVisible(False)
+            self.dot.set_color(Tokens.ACCENT_WARNING)
+            self.lbl.setText("Pemutaran dijeda")
+        else:
+            self.bar.setVisible(False)
+            self.dot.set_color(Tokens.TEXT_MUTED)
+            self.lbl.setText("Tahan pose huruf stabil untuk mengeja")
+
+
+class _FlatProgressWell(QWidget):
+    """Recessed 6px bar with rounded fill and zero border."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedHeight(6)
+        self._ratio = 0.0
+        self._color = QColor(Tokens.ACCENT_INFO)
+
+    def set_progress(self, ratio: float, hex_color: str) -> None:
+        self._ratio = max(0.0, min(1.0, ratio))
+        self._color = QColor(hex_color)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect())
+        bg_path = QPainterPath()
+        bg_path.addRoundedRect(rect, 3.0, 3.0)
+        painter.fillPath(bg_path, QColor(Tokens.WELL))
+
+        fill_w = rect.width() * self._ratio
+        if fill_w > 1.0:
+            fill_rect = QRectF(rect.left(), rect.top(), fill_w, rect.height())
+            fill_path = QPainterPath()
+            fill_path.addRoundedRect(fill_rect, 3.0, 3.0)
+            painter.fillPath(fill_path, self._color)
+
+
+class BisindoInstrumentWindow(FloatingCardWindow):
+    """Main Quiet Graphite Instrument desktop shell driving BisindoPipeline."""
+
+    def __init__(self, pipeline: Any, source: Union[int, str]):
+        super().__init__()
+        self.pipeline = pipeline
+        self.source = source
+
+        # Classify source type
+        self.is_image_mode = (
+            isinstance(source, str)
+            and Path(source).exists()
+            and (Path(source).is_dir() or Path(source).suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"})
+        )
+        self.is_webcam = isinstance(source, int)
+
+        self.cap: Optional[cv2.VideoCapture] = None
+        self.image_files: List[Path] = []
+        self.image_idx: int = 0
+        self.paused: bool = False
+        self.last_annotated: Optional[np.ndarray] = None
+        self.source_label: str = ""
+        self.prev_time: float = time.perf_counter()
+        self.fps: float = 0.0
+
+        self.resize(1056, 676)
+        self._build_ui()
+        self._bind_shortcuts()
+        self._init_source()
+
+        self.frame_timer = QTimer(self)
+        self.frame_timer.setInterval(15)
+        self.frame_timer.timeout.connect(self._step_frame)
+        if not self.is_image_mode and self.cap is not None:
+            self.frame_timer.start()
+
+    def _build_ui(self) -> None:
+        # 1. Top Draggable Header
+        hdr = DraggableHeaderBar(self, self.card)
+        hdr_lay = QHBoxLayout(hdr)
+        hdr_lay.setContentsMargins(0, 0, 0, 0)
+        hdr_lay.setSpacing(10)
+
+        self.hdr_dot = CalmStatusDot(Tokens.TEXT_MUTED, hdr)
+        title_lbl = QLabel("Penerjemah BISINDO", hdr)
+        title_lbl.setFont(make_ui_font(15, 600))
+        title_lbl.setStyleSheet(f"color: {Tokens.TEXT_PRIMARY}; background: transparent;")
+
+        self.src_lbl = QLabel("", hdr)
+        self.src_lbl.setFont(make_ui_font(12, 400))
+        self.src_lbl.setStyleSheet(f"color: {Tokens.TEXT_SECONDARY}; background: transparent;")
+
+        self.fps_lbl = QLabel("0.0 FPS", hdr)
+        self.fps_lbl.setFont(make_mono_font(11, 500))
+        self.fps_lbl.setStyleSheet(
+            f"background: {Tokens.WELL}; color: {Tokens.TEXT_SECONDARY}; "
+            f"border-radius: {Tokens.RADIUS_KEYCAP}px; padding: 3px 8px;"
+        )
+
+        hdr_lay.addWidget(self.hdr_dot)
+        hdr_lay.addWidget(title_lbl)
+        hdr_lay.addWidget(self.src_lbl)
+        hdr_lay.addStretch(1)
+        hdr_lay.addWidget(self.fps_lbl)
+        hdr_lay.addWidget(KeycapBadge("Esc", hdr))
+
+        min_btn = QuietWindowButton("minimize", hdr)
+        min_btn.clicked.connect(self.showMinimized)
+        close_btn = QuietWindowButton("close", hdr)
+        close_btn.clicked.connect(self.close)
+        hdr_lay.addWidget(min_btn)
+        hdr_lay.addWidget(close_btn)
+        self.card_layout.addWidget(hdr)
+
+        # 2. Main Asymmetric 2-Column Workspace
+        body_row = QHBoxLayout()
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(16)
+
+        # Left column: Recessed Viewport + Command/Toast bar
+        left_col = QVBoxLayout()
+        left_col.setContentsMargins(0, 0, 0, 0)
+        left_col.setSpacing(10)
+
+        self.viewport = QuietViewport(self.card)
+        self.viewport.setMinimumSize(620, 440)
+        self.viewport.set_empty_text("Memuat sumber input...")
+        left_col.addWidget(self.viewport, 1)
+
+        self.cmd_strip = _CommandHoldStrip(self.card)
+        left_col.addWidget(self.cmd_strip)
+        body_row.addLayout(left_col, 1)
+
+        # Right column: Telemetry, Spelling/Suggestions, Controls, Accordion
+        right_wrap = QWidget(self.card)
+        right_wrap.setFixedWidth(308)
+        right_col = QVBoxLayout(right_wrap)
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(12)
+
+        # 2a. Prediction Card
+        pred_box = QFrame(right_wrap)
+        pred_box.setStyleSheet(
+            f"QFrame {{ background: {Tokens.ACCORDION_HDR}; border-radius: {Tokens.RADIUS_WELL}px; border: none; }}"
+        )
+        p_lay = QVBoxLayout(pred_box)
+        p_lay.setContentsMargins(14, 12, 14, 12)
+        p_lay.setSpacing(8)
+
+        p_top = QHBoxLayout()
+        p_top.setContentsMargins(0, 0, 0, 0)
+        p_cap = QLabel("Prediksi Aktif", pred_box)
+        p_cap.setFont(make_ui_font(11, 500))
+        p_cap.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+        self.roi_meta_lbl = QLabel("Menunggu", pred_box)
+        self.roi_meta_lbl.setFont(make_mono_font(11, 400))
+        self.roi_meta_lbl.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+        p_top.addWidget(p_cap)
+        p_top.addStretch(1)
+        p_top.addWidget(self.roi_meta_lbl)
+        p_lay.addLayout(p_top)
+
+        readout_row = QHBoxLayout()
+        readout_row.setContentsMargins(0, 0, 0, 0)
+        readout_row.setSpacing(10)
+        self.letter_lbl = QLabel("-", pred_box)
+        self.letter_lbl.setFont(make_ui_font(32, 600))
+        self.letter_lbl.setStyleSheet(f"color: {Tokens.TEXT_PRIMARY}; background: transparent;")
+        self.conf_lbl = QLabel("--", pred_box)
+        self.conf_lbl.setFont(make_mono_font(13, 500))
+        self.conf_lbl.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+        self.disambig_lbl = QLabel("", pred_box)
+        self.disambig_lbl.setFont(make_ui_font(11, 400))
+        self.disambig_lbl.setStyleSheet(f"color: {Tokens.ACCENT_INFO}; background: transparent;")
+        self.disambig_lbl.setWordWrap(True)
+
+        readout_row.addWidget(self.letter_lbl)
+        readout_row.addWidget(self.conf_lbl)
+        readout_row.addStretch(1)
+        readout_row.addWidget(self.disambig_lbl)
+        p_lay.addLayout(readout_row)
+
+        self.top3_lbl = QLabel("Top-3: -", pred_box)
+        self.top3_lbl.setFont(make_mono_font(11, 400))
+        self.top3_lbl.setStyleSheet(f"color: {Tokens.TEXT_SECONDARY}; background: transparent;")
+        p_lay.addWidget(self.top3_lbl)
+        right_col.addWidget(pred_box)
+
+        # 2b. Spelling Draft + Clickable Word Predictions
+        draft_hdr = QHBoxLayout()
+        draft_hdr.setContentsMargins(2, 0, 2, 0)
+        d_title = QLabel("Ejaan & Saran Kata", right_wrap)
+        d_title.setFont(make_ui_font(11, 500))
+        d_title.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+        draft_hdr.addWidget(d_title)
+        draft_hdr.addStretch(1)
+        right_col.addLayout(draft_hdr)
+
+        self.draft_well = RecessedWell(Tokens.RADIUS_WELL, right_wrap)
+        self.draft_well.setMinimumHeight(52)
+        d_well_lay = QVBoxLayout(self.draft_well)
+        d_well_lay.setContentsMargins(12, 10, 12, 10)
+        self.draft_lbl = QLabel("|", self.draft_well)
+        self.draft_lbl.setFont(make_mono_font(14, 500))
+        self.draft_lbl.setStyleSheet(f"color: {Tokens.TEXT_PRIMARY}; background: transparent;")
+        self.draft_lbl.setWordWrap(True)
+        d_well_lay.addWidget(self.draft_lbl)
+        right_col.addWidget(self.draft_well)
+
+        # Dynamic suggestion chips row
+        self.sugg_row = QHBoxLayout()
+        self.sugg_row.setContentsMargins(0, 0, 0, 0)
+        self.sugg_row.setSpacing(6)
+        self.sugg_buttons: List[QuietButton] = []
+        self.sugg_placeholder = QLabel("Saran kata muncul saat mengeja", right_wrap)
+        self.sugg_placeholder.setFont(make_ui_font(11, 400))
+        self.sugg_placeholder.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+        self.sugg_row.addWidget(self.sugg_placeholder)
+        right_col.addLayout(self.sugg_row)
+
+        # Edit / Commit Action Row
+        edit_row = QHBoxLayout()
+        edit_row.setContentsMargins(0, 0, 0, 0)
+        edit_row.setSpacing(6)
+
+        if self.is_image_mode:
+            prev_btn = QuietButton("Sebelumnya", "secondary", "P", right_wrap)
+            prev_btn.clicked.connect(self._prev_image)
+            next_btn = QuietButton("Berikutnya", "primary", "N", right_wrap)
+            next_btn.clicked.connect(self._next_image)
+            edit_row.addWidget(prev_btn, 1)
+            edit_row.addWidget(next_btn, 1)
+        else:
+            sp_btn = QuietButton("Spasi", "secondary", "Space", right_wrap)
+            sp_btn.clicked.connect(self._on_space_action)
+            bk_btn = QuietButton("Hapus", "secondary", "Bksp", right_wrap)
+            bk_btn.clicked.connect(self._on_backspace)
+            en_btn = QuietButton("Kirim", "primary", "Enter", right_wrap)
+            en_btn.clicked.connect(self._on_enter)
+            edit_row.addWidget(sp_btn)
+            edit_row.addWidget(bk_btn)
+            edit_row.addWidget(en_btn, 1)
+        right_col.addLayout(edit_row)
+
+        # 2c. Tactile Toggles & Secondary Utility Row
+        ctrl_box = QFrame(right_wrap)
+        ctrl_box.setStyleSheet(
+            f"QFrame {{ background: {Tokens.ACCORDION_HDR}; border-radius: {Tokens.RADIUS_WELL}px; border: none; }}"
+        )
+        c_lay = QVBoxLayout(ctrl_box)
+        c_lay.setContentsMargins(14, 10, 14, 10)
+        c_lay.setSpacing(10)
+
+        # Mirror row
+        m_row = QHBoxLayout()
+        m_row.setContentsMargins(0, 0, 0, 0)
+        m_row.setSpacing(8)
+        m_lbl = QLabel("Mirror kamera", ctrl_box)
+        m_lbl.setFont(make_ui_font(12, 500))
+        m_lbl.setStyleSheet(f"color: {Tokens.TEXT_PRIMARY}; background: transparent;")
+        self.mirror_switch = QuietToggleSwitch(checked=bool(self.pipeline.mirror_mode), parent=ctrl_box)
+        self.mirror_switch.toggled.connect(self._on_mirror_toggled)
+        m_row.addWidget(m_lbl, 1)
+        m_row.addWidget(KeycapBadge("M", ctrl_box))
+        m_row.addWidget(self.mirror_switch)
+        c_lay.addLayout(m_row)
+
+        # Command pose row
+        g_row = QHBoxLayout()
+        g_row.setContentsMargins(0, 0, 0, 0)
+        g_row.setSpacing(8)
+        g_lbl = QLabel("Pose perintah", ctrl_box)
+        g_lbl.setFont(make_ui_font(12, 500))
+        g_lbl.setStyleSheet(f"color: {Tokens.TEXT_PRIMARY}; background: transparent;")
+        self.cmd_switch = QuietToggleSwitch(checked=bool(self.pipeline.command_poses_enabled), parent=ctrl_box)
+        self.cmd_switch.toggled.connect(self._on_cmd_toggled)
+        g_row.addWidget(g_lbl, 1)
+        g_row.addWidget(KeycapBadge("G", ctrl_box))
+        g_row.addWidget(self.cmd_switch)
+        c_lay.addLayout(g_row)
+        right_col.addWidget(ctrl_box)
+
+        util_row = QHBoxLayout()
+        util_row.setContentsMargins(0, 0, 0, 0)
+        util_row.setSpacing(6)
+        snap_btn = QuietButton("Simpan Foto", "secondary", "S", right_wrap)
+        snap_btn.clicked.connect(self._save_snapshot)
+        clr_btn = QuietButton("Bersihkan", "secondary", "C", right_wrap)
+        clr_btn.clicked.connect(self._clear_text)
+        util_row.addWidget(snap_btn, 1)
+        util_row.addWidget(clr_btn, 1)
+        right_col.addLayout(util_row)
+
+        if not self.is_webcam and not self.is_image_mode:
+            self.pause_btn = QuietButton("Jeda Video", "secondary", "Space", right_wrap)
+            self.pause_btn.clicked.connect(self._toggle_pause)
+            right_col.addWidget(self.pause_btn)
+
+        # 2d. Borderless Collapsible Accordion (collapsed by default)
+        self.guide_accordion = QuietAccordion(
+            "Panduan Pose & Pintasan",
+            status_text="Pose aktif" if self.pipeline.command_poses_enabled else "Nonaktif",
+            expanded=False,
+            parent=right_wrap,
+        )
+        scroll = QScrollArea(self.guide_accordion.body)
+        scroll.setWidgetResizable(True)
+        scroll.setMaximumHeight(138)
+        scroll_inner = QWidget(scroll)
+        sc_lay = QVBoxLayout(scroll_inner)
+        sc_lay.setContentsMargins(0, 0, 6, 0)
+        sc_lay.setSpacing(6)
+
+        guide_items = [
+            ("5 Jari Terbuka", "Pilih kata / Kirim"),
+            ("Pose ILY", "Hapus 1 huruf"),
+            ("M", "Mirror kamera"),
+            ("G", "Toggle pose perintah"),
+            ("Space", "Tambah spasi / Jeda"),
+            ("Bksp", "Hapus 1 huruf"),
+            ("Enter", "Pilih / Kirim"),
+            ("S", "Simpan tangkapan"),
+            ("C", "Bersihkan teks"),
+            ("Esc", "Tutup instrumen"),
+        ]
+        for k, desc in guide_items:
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            row.addWidget(KeycapBadge(k, scroll_inner))
+            dl = QLabel(desc, scroll_inner)
+            dl.setFont(make_ui_font(11, 400))
+            dl.setStyleSheet(f"color: {Tokens.TEXT_SECONDARY}; background: transparent;")
+            row.addWidget(dl, 1)
+            sc_lay.addLayout(row)
+        sc_lay.addStretch(1)
+        scroll.setWidget(scroll_inner)
+        self.guide_accordion.body_layout.addWidget(scroll)
+        right_col.addWidget(self.guide_accordion)
+
+        right_col.addStretch(1)
+        body_row.addWidget(right_wrap)
+        self.card_layout.addLayout(body_row, 1)
+
+    def _bind_shortcuts(self) -> None:
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.close)
+        QShortcut(QKeySequence("Q"), self, activated=self.close)
+        QShortcut(QKeySequence("M"), self, activated=lambda: self.mirror_switch.toggle())
+        QShortcut(QKeySequence("G"), self, activated=lambda: self.cmd_switch.toggle())
+        QShortcut(QKeySequence("S"), self, activated=self._save_snapshot)
+        QShortcut(QKeySequence("C"), self, activated=self._clear_text)
+        QShortcut(QKeySequence(Qt.Key.Key_Backspace), self, activated=self._on_backspace)
+        QShortcut(QKeySequence("B"), self, activated=self._on_backspace)
+        QShortcut(QKeySequence(Qt.Key.Key_Return), self, activated=self._on_enter)
+        QShortcut(QKeySequence(Qt.Key.Key_Enter), self, activated=self._on_enter)
+        QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self._on_space_action)
+        if self.is_image_mode:
+            QShortcut(QKeySequence("N"), self, activated=self._next_image)
+            QShortcut(QKeySequence("P"), self, activated=self._prev_image)
+
+    def _init_source(self) -> None:
+        if self.is_image_mode:
+            p = Path(str(self.source))
+            exts = {".jpg", ".jpeg", ".png", ".bmp"}
+            self.image_files = [p] if p.is_file() else [x for x in sorted(p.rglob("*")) if x.suffix.lower() in exts]
+            if not self.image_files:
+                self.viewport.set_empty_text("Tidak ada file citra ditemukan")
+                return
+            self._process_static_image()
+            return
+
+        if self.is_webcam:
+            self.cap = cv2.VideoCapture(int(self.source), cv2.CAP_DSHOW)
+            self.source_label = f"Kamera {self.source}"
+        else:
+            self.cap = cv2.VideoCapture(str(self.source))
+            self.source_label = f"Video: {Path(str(self.source)).name}"
+
+        if not self.cap.isOpened():
+            self.cap = None
+            self.hdr_dot.set_color(Tokens.ACCENT_ERROR)
+            self.src_lbl.setText(f"{self.source_label} (gagal dibuka)")
+            self.viewport.set_empty_text(f"Gagal membuka sumber input: {self.source}")
+            return
+
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        self.src_lbl.setText(self.source_label)
+
+    def _process_static_image(self) -> None:
+        if not self.image_files:
+            return
+        cur = self.image_files[self.image_idx]
+        frame = cv2.imread(str(cur))
+        self.source_label = f"Citra {self.image_idx + 1}/{len(self.image_files)}: {cur.name}"
+        self.src_lbl.setText(self.source_label)
+        if frame is None:
+            self.viewport.set_empty_text(f"Gagal membaca {cur.name}")
+            return
+        self.pipeline.prob_buffer.clear()
+        annotated = self.pipeline.process_and_annotate_frame(
+            frame, fps=0.0, source_label=self.source_label, bypass_velocity_filter=True, render_hud=False
+        )
+        self.last_annotated = annotated
+        self.viewport.set_bgr_frame(annotated)
+        self._sync_telemetry()
+
+    def _prev_image(self) -> None:
+        if self.image_files:
+            self.image_idx = (self.image_idx - 1 + len(self.image_files)) % len(self.image_files)
+            self._process_static_image()
+
+    def _next_image(self) -> None:
+        if self.image_files:
+            self.image_idx = (self.image_idx + 1) % len(self.image_files)
+            self._process_static_image()
+
+    def _step_frame(self) -> None:
+        if self.paused or self.cap is None:
+            return
+        ret, frame = self.cap.read()
+        if not ret:
+            if not self.is_webcam:
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            return
+
+        if self.is_webcam and self.pipeline.mirror_mode:
+            frame = cv2.flip(frame, 1)
+
+        now = time.perf_counter()
+        self.fps = 0.9 * self.fps + 0.1 * (1.0 / max(1e-4, now - self.prev_time))
+        self.prev_time = now
+
+        annotated = self.pipeline.process_and_annotate_frame(
+            frame, fps=self.fps, source_label=self.source_label, render_hud=False
+        )
+        self.last_annotated = annotated
+        self.viewport.set_bgr_frame(annotated)
+        self._sync_telemetry()
+
+    def _sync_telemetry(self) -> None:
+        t: Dict[str, Any] = getattr(self.pipeline, "last_telemetry", {})
+        state = t.get("state", "ABSENT")
+
+        dot_color = (
+            Tokens.ACCENT_POSITIVE if state == "STABLE"
+            else (Tokens.ACCENT_WARNING if state == "TRANSITION" else Tokens.TEXT_MUTED)
+        )
+        self.hdr_dot.set_color(dot_color)
+        self.fps_lbl.setText(f"{self.fps:.1f} FPS" if not self.is_image_mode else "Citra Statis")
+
+        roi_mode = t.get("roi_mode", "idle")
+        speed = t.get("speed", 0.0)
+        self.roi_meta_lbl.setText(f"{roi_mode} · v={speed:.2f}")
+
+        letter = t.get("letter", "-")
+        conf = t.get("conf", 0.0)
+        self.letter_lbl.setText(letter)
+        if letter != "-":
+            self.conf_lbl.setText(f"{conf * 100:.0f}%")
+            c_col = Tokens.ACCENT_POSITIVE if conf >= 0.65 else Tokens.ACCENT_WARNING
+            self.conf_lbl.setStyleSheet(f"color: {c_col}; background: transparent;")
+            self.letter_lbl.setStyleSheet(f"color: {Tokens.TEXT_PRIMARY}; background: transparent;")
+        else:
+            self.conf_lbl.setText("--")
+            self.conf_lbl.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+            self.letter_lbl.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+
+        note = t.get("disambig_note") or ""
+        self.disambig_lbl.setText(note)
+
+        top3 = t.get("top3", [])
+        if top3:
+            self.top3_lbl.setText("  ".join(f"{c} {p * 100:.0f}%" for c, p in top3))
+        else:
+            self.top3_lbl.setText("Top-3: -")
+
+        draft = "".join(self.pipeline.recognized_letters)
+        self.draft_lbl.setText(f"{draft[-48:]}|" if draft else "|")
+
+        # Update suggestion chips from live pipeline state
+        suggs = list(self.pipeline.current_suggestions)
+        self._render_suggestions(suggs)
+
+        # Update live fading subtitle & toast directly
+        now = time.perf_counter()
+        sub_txt = self.pipeline.subtitle_text
+        sub_alpha = (
+            min(1.0, (self.pipeline.subtitle_until - now) / 1.2)
+            if (sub_txt and now < self.pipeline.subtitle_until)
+            else 0.0
+        )
+        toast_txt = self.pipeline.toast_text
+        toast_alpha = (
+            min(1.0, (self.pipeline.toast_until - now) / 0.5)
+            if (toast_txt and now < self.pipeline.toast_until)
+            else 0.0
+        )
+        self.viewport.set_subtitle(sub_txt if sub_alpha > 0.0 else "", sub_alpha)
+        self.cmd_strip.update_state(
+            t.get("cmd_hold"),
+            toast_txt if toast_alpha > 0.0 else "",
+            toast_alpha,
+            self.paused,
+        )
+
+    def _render_suggestions(self, suggs: List[str]) -> None:
+        existing = [b.button_text() for b in self.sugg_buttons]
+        if existing == suggs and ((len(suggs) > 0) != self.sugg_placeholder.isVisible()):
+            return
+
+        for b in self.sugg_buttons:
+            self.sugg_row.removeWidget(b)
+            b.hide()
+            b.setParent(None)
+            b.deleteLater()
+        self.sugg_buttons.clear()
+
+        if not suggs:
+            self.sugg_placeholder.setVisible(True)
+            return
+
+        self.sugg_placeholder.setVisible(False)
+        for idx, word in enumerate(suggs[:3]):
+            btn = QuietButton(word, variant="secondary", keycap="Enter" if idx == 0 else None, parent=self.card)
+            btn.setFixedHeight(28)
+            btn.clicked.connect(lambda _=False, w=word: self._accept_word(w))
+            self.sugg_row.addWidget(btn)
+            self.sugg_buttons.append(btn)
+
+    def _accept_word(self, word: str) -> None:
+        self.pipeline.accept_suggestion(word)
+        self._sync_telemetry()
+
+    def _on_mirror_toggled(self, checked: bool) -> None:
+        self.pipeline.mirror_mode = checked
+        self.pipeline.prob_buffer.clear()
+        self.pipeline.velocity_filter.reset()
+
+    def _on_cmd_toggled(self, checked: bool) -> None:
+        self.pipeline.command_poses_enabled = checked
+        self.pipeline._reset_cmd_hold()
+        self.guide_accordion.set_status_text("Pose aktif" if checked else "Nonaktif")
+
+    def _on_space_action(self) -> None:
+        if self.is_webcam:
+            self.pipeline.recognized_letters.append(" ")
+            self.pipeline._update_suggestions()
+            self._sync_telemetry()
+        elif not self.is_image_mode:
+            self._toggle_pause()
+
+    def _toggle_pause(self) -> None:
+        self.paused = not self.paused
+        if hasattr(self, "pause_btn"):
+            self.pause_btn.set_button_text("Lanjutkan" if self.paused else "Jeda Video")
+        self._sync_telemetry()
+
+    def _on_backspace(self) -> None:
+        self.pipeline._trigger_backspace()
+        self._sync_telemetry()
+
+    def _on_enter(self) -> None:
+        self.pipeline._trigger_enter()
+        self._sync_telemetry()
+
+    def _clear_text(self) -> None:
+        self.pipeline.recognized_letters.clear()
+        self.pipeline.last_stable_letter = ""
+        self.pipeline.stable_letter_frames = 0
+        self.pipeline.current_suggestions = []
+        self.pipeline.subtitle_text = ""
+        self.pipeline.subtitle_until = 0.0
+        self.pipeline._show_toast("Teks dibersihkan", 1.2)
+        self._sync_telemetry()
+
+    def _save_snapshot(self) -> None:
+        if self.last_annotated is None:
+            return
+        name = f"snapshot_{int(time.time())}.jpg"
+        cv2.imwrite(name, self.last_annotated)
+        self.pipeline._show_toast(f"Tersimpan: {name}", 1.6)
+        self._sync_telemetry()
+
+    def closeEvent(self, event) -> None:
+        if hasattr(self, "frame_timer"):
+            self.frame_timer.stop()
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+        self.pipeline.detector.close()
+        super().closeEvent(event)
+
+
+def launch_translator_window(pipeline: Any, source: Union[int, str]) -> None:
+    """Runs the Quiet Graphite Instrument translator desktop window."""
+    app = QApplication.instance()
+    owns_app = app is None
+    if owns_app:
+        app = QApplication(["bisindo-translator"])
+
+    win = BisindoInstrumentWindow(pipeline, source)
+    win.show()
+
+    screen = app.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        x = avail.x() + (avail.width() - win.width()) // 2
+        y = avail.y() + (avail.height() - win.height()) // 2
+        win.move(x, y)
+
+    if owns_app:
+        app.exec()
+    else:
+        from PySide6.QtCore import QEventLoop
+        loop = QEventLoop()
+        win.closed.connect(loop.quit)
+        loop.exec()

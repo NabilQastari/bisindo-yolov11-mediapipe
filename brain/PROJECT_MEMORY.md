@@ -106,7 +106,8 @@ E:\Semester 5\C&V\Project Citra\
   - `src/utils/box_utils.py`: Adaptive Dual-Hand Unified Bounding Box & 1:1 Square Unified ROI (`compute_square_unified_roi`, `crop_square_roi`).
   - `src/utils/geometry.py`: 3D joint angles, 174-dim Dual-Hand Feature Extractor (`extract_dual_hand_features`), authentic BISINDO geometric disambiguation (`disambiguate_bisindo_pair` M vs N, B vs F), & dedicated 1-hand command poses (`detect_command_pose`: **5-Jari Spread UP = ENTER**, **ILY = BACKSPACE**).
   - `src/utils/word_predictor.py`: `WordPredictor` kamus bahasa Indonesia (~130+ kata dasar) dengan pembelajaran kata dinamis per sesi (`suggest`, `learn_word`).
-  - `src/utils/camera_gui.py`: GUI Tkinter pemilih kamera & sumber input (*live preview*, *Mirror toggle*, *Browse Video/Citra/Folder*).
+  - `src/ui/` (`graphite_theme.py`, `components.py`, `translator_window.py`): Sistem antarmuka desktop PySide6 berkonsep **"Quiet Graphite Instrument"** (borderless `FramelessWindowHint` + `WA_TranslucentBackground`, drop shadow `28px`, surface ramp `#1c1c20`–`#101012`, inner shadow pada viewport/input, toggle `42x22px`, akordion lipat `40px`, keycaps `Cascadia Mono`, & Live Subtitle terintegrasi).
+  - `src/utils/camera_gui.py`: Pemilih kamera & sumber input berbasis PySide6 ("Quiet Graphite Instrument") dengan pratinjau live 16:9 ter-recess, custom borderless selector, dan inline validation alert.
   - `src/modules/velocity_filter.py`: Velocity-Aware Transition Filter (Anti-ghost recognition).
   - `src/modules/dual_hand_detector.py`: MediaPipe Tasks HandLandmarker 42 keypoints extractor (`det_max_width=640`, label-collision guard, real-time timestamps).
   - `src/modules/landmark_classifier.py`: PyTorch 42-Keypoint Dual-Hand Landmark MLP (`LandmarkMLP` + `LandmarkClassifierWrapper`).

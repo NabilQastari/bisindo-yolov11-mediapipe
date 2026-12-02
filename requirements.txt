@@ -8,6 +8,9 @@ pillow>=9.0.0
 # Graphify & Knowledge Graph Tooling
 graphifyy>=0.1.0
 
+# Desktop UI (Quiet Graphite Instrument)
+PySide6-Essentials>=6.7.0
+
 # Utilities
 pyyaml>=6.0
 tqdm>=4.65.0
