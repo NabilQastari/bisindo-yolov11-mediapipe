@@ -24,9 +24,9 @@ _FINGERTIP_IDS = (4, 8, 12, 16, 20)
 class VelocityAwareFilter:
     def __init__(
         self,
-        velocity_threshold: float = 0.28,
-        finger_velocity_threshold: float = 1.35,
-        stability_min_frames: int = 3,
+        velocity_threshold: float = 0.38,
+        finger_velocity_threshold: float = 3.0,
+        stability_min_frames: int = 2,
         smoothing_alpha: float = 0.65,
     ):
         """
@@ -121,7 +121,10 @@ class VelocityAwareFilter:
 
             cur_tips_l = self._normalized_tips(landmarks_left)
             if cur_tips_l is not None and self.last_tips_left is not None:
-                inst_fl = float(np.mean(np.linalg.norm(cur_tips_l - self.last_tips_left, axis=1))) / dt
+                # Apply sub-pixel noise deadband (0.045 palm_scale) so static MediaPipe jitter doesn't flicker TRANSITION
+                mean_disp_l = float(np.mean(np.linalg.norm(cur_tips_l - self.last_tips_left, axis=1)))
+                eff_disp_l = max(0.0, mean_disp_l - 0.045)
+                inst_fl = eff_disp_l / dt
                 self.smoothed_finger_left = self.smoothing_alpha * inst_fl + (1.0 - self.smoothing_alpha) * self.smoothed_finger_left
             finger_l = self.smoothed_finger_left
             self.last_tips_left = cur_tips_l
@@ -143,7 +146,9 @@ class VelocityAwareFilter:
 
             cur_tips_r = self._normalized_tips(landmarks_right)
             if cur_tips_r is not None and self.last_tips_right is not None:
-                inst_fr = float(np.mean(np.linalg.norm(cur_tips_r - self.last_tips_right, axis=1))) / dt
+                mean_disp_r = float(np.mean(np.linalg.norm(cur_tips_r - self.last_tips_right, axis=1)))
+                eff_disp_r = max(0.0, mean_disp_r - 0.045)
+                inst_fr = eff_disp_r / dt
                 self.smoothed_finger_right = self.smoothing_alpha * inst_fr + (1.0 - self.smoothing_alpha) * self.smoothed_finger_right
             finger_r = self.smoothed_finger_right
             self.last_tips_right = cur_tips_r

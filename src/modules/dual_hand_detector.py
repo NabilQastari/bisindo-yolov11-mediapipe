@@ -39,7 +39,7 @@ class DualHandDetector:
         min_detection_confidence: Optional[float] = None,
         min_presence_confidence: Optional[float] = None,
         min_tracking_confidence: Optional[float] = None,
-        det_max_width: int = 480,
+        det_max_width: int = 640,
         reject_face_overlap: Optional[bool] = None,
         min_hand_score: Optional[float] = None,
     ):
@@ -50,11 +50,11 @@ class DualHandDetector:
         self.static_mode = static_image_mode
         self.det_max_width = det_max_width
         self.reject_face_overlap = (not static_image_mode) if reject_face_overlap is None else reject_face_overlap
-        self.min_hand_score = (0.20 if static_image_mode else 0.50) if min_hand_score is None else min_hand_score
+        self.min_hand_score = (0.20 if static_image_mode else 0.30) if min_hand_score is None else min_hand_score
 
-        det_conf = (0.25 if static_image_mode else 0.45) if min_detection_confidence is None else min_detection_confidence
-        pres_conf = (0.25 if static_image_mode else 0.45) if min_presence_confidence is None else min_presence_confidence
-        trk_conf = (0.25 if static_image_mode else 0.35) if min_tracking_confidence is None else min_tracking_confidence
+        det_conf = (0.25 if static_image_mode else 0.28) if min_detection_confidence is None else min_detection_confidence
+        pres_conf = (0.25 if static_image_mode else 0.28) if min_presence_confidence is None else min_presence_confidence
+        trk_conf = 0.25 if min_tracking_confidence is None else min_tracking_confidence
 
         running_mode = vision.RunningMode.IMAGE if static_image_mode else vision.RunningMode.VIDEO
 
@@ -86,16 +86,16 @@ class DualHandDetector:
         if self._face_cascade is None:
             return []
         self._face_frame_counter += 1
-        # Run face scan strictly every 6 frames at 240px width (~0.6ms amortized overhead)
-        if self._face_frame_counter % 6 == 1:
+        # Run face scan every 8 frames at 320px width (~0.5ms amortized overhead)
+        if self._face_frame_counter % 8 == 1:
             dh, dw = det_frame_bgr.shape[:2]
-            scale = min(1.0, 240.0 / float(max(1, dw)))
+            scale = min(1.0, 320.0 / float(max(1, dw)))
             sw = max(1, int(round(dw * scale)))
             sh = max(1, int(round(dh * scale)))
             small = cv2.resize(det_frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA) if scale < 1.0 else det_frame_bgr
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             faces = self._face_cascade.detectMultiScale(
-                gray, scaleFactor=1.20, minNeighbors=4, minSize=(28, 28)
+                gray, scaleFactor=1.20, minNeighbors=5, minSize=(36, 36)
             )
             boxes: List[Tuple[float, float, float, float]] = []
             for (fx, fy, fw, fh) in faces:
@@ -120,8 +120,8 @@ class DualHandDetector:
         h_area = max(1e-6, (hx2 - hx1) * (hy2 - hy1))
 
         for (fx1, fy1, fx2, fy2) in face_boxes:
-            # Upper 82% of detected face box covers forehead, eyes, nose, and mouth
-            upper_fy2 = fy1 + 0.82 * (fy2 - fy1)
+            # Target strictly upper-60% of face (forehead/eyes/nose) & low-confidence false hand
+            upper_fy2 = fy1 + 0.62 * (fy2 - fy1)
             center_in_face = (fx1 <= cx <= fx2) and (fy1 <= cy <= upper_fy2)
             ix1 = max(hx1, fx1)
             iy1 = max(hy1, fy1)
@@ -130,10 +130,9 @@ class DualHandDetector:
             inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
             overlap_ratio = inter / h_area
 
-            # Reject if center sits inside upper face box (unless ultra-high confidence)
-            if center_in_face and score < 0.92:
+            if center_in_face and score < 0.78:
                 return True
-            if overlap_ratio >= 0.60 and score < 0.88:
+            if overlap_ratio >= 0.70 and score < 0.72:
                 return True
         return False
 

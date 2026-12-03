@@ -94,32 +94,32 @@ def interactive_select_source() -> Union[int, str]:
 
 
 class BisindoPipeline:
-    LETTER_CONF_THRESHOLD = 0.58
-    LETTER_MARGIN_THRESHOLD = 0.16
-    LETTER_HOLD_FRAMES = 6
+    LETTER_CONF_THRESHOLD = 0.48
+    LETTER_MARGIN_THRESHOLD = 0.12
+    LETTER_HOLD_FRAMES = 5
 
     def __init__(
         self,
         yolo_model_path: Optional[str] = None,
         landmark_weights_path: Optional[str] = None,
-        velocity_threshold: float = 0.28,
-        stability_min_frames: int = 3,
+        velocity_threshold: float = 0.38,
+        stability_min_frames: int = 2,
         static_image_mode: bool = False
     ):
         print("\n[Inisialisasi Pipeline BISINDO Hybrid Ensemble]")
         self.detector = DualHandDetector(
             static_image_mode=static_image_mode,
             max_num_hands=2,
-            min_detection_confidence=0.25 if static_image_mode else 0.45,
-            min_presence_confidence=0.25 if static_image_mode else 0.45,
-            min_tracking_confidence=0.25 if static_image_mode else 0.35,
-            det_max_width=480,
+            min_detection_confidence=0.25 if static_image_mode else 0.28,
+            min_presence_confidence=0.25 if static_image_mode else 0.28,
+            min_tracking_confidence=0.25,
+            det_max_width=640,
             reject_face_overlap=not static_image_mode,
         )
 
         self.velocity_filter = VelocityAwareFilter(
             velocity_threshold=velocity_threshold,
-            finger_velocity_threshold=1.35,
+            finger_velocity_threshold=3.0,
             stability_min_frames=stability_min_frames,
             smoothing_alpha=0.65
         )
@@ -462,12 +462,7 @@ class BisindoPipeline:
                 active_pred = "LEPAS POSE..."
             else:
                 self._reset_cmd_hold()
-                if bypass_velocity_filter or self._last_p_yolo is None or (self._yolo_frame_tick % 2 == 0):
-                    p_yolo = self._predict_yolo_probs(frame, roi_sq)
-                    self._last_p_yolo = p_yolo
-                else:
-                    p_yolo = self._last_p_yolo
-                self._yolo_frame_tick += 1
+                p_yolo = self._predict_yolo_probs(frame, roi_sq)
                 p_lm = self.landmark_clf.predict_proba(res.landmarks_left, res.landmarks_right) if self.landmark_clf else None
 
                 if p_yolo is not None and p_lm is not None:
@@ -767,7 +762,7 @@ class BisindoPipeline:
 
         if is_webcam:
             from src.utils.camera_gui import configure_webcam_capture
-            configure_webcam_capture(cap, 640, 480)
+            configure_webcam_capture(cap, 1280, 720)
         else:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)

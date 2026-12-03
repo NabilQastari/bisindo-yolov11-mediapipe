@@ -564,7 +564,7 @@ class BisindoInstrumentWindow(FloatingCardWindow):
             return
 
         if self.is_webcam:
-            configure_webcam_capture(self.cap, 640, 480)
+            configure_webcam_capture(self.cap, 1280, 720)
         self.src_lbl.setText(self.source_label)
 
     def _process_static_image(self) -> None:

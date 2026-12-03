@@ -35,10 +35,9 @@ from src.ui.components import (
 from src.ui.graphite_theme import Tokens, make_mono_font, make_ui_font
 
 
-def configure_webcam_capture(cap: cv2.VideoCapture, width: int = 640, height: int = 480) -> None:
-    """Requests MJPG + single-frame buffer + 30 FPS so modern laptop webcams don't stall on YUY2."""
+def configure_webcam_capture(cap: cv2.VideoCapture, width: int = 1280, height: int = 720) -> None:
+    """Configures low-latency single-frame buffer and clean 16:9 resolution without FOURCC glitches."""
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_FPS, 30)
@@ -55,7 +54,7 @@ def probe_cameras(max_to_test: int = 6) -> List[Dict[str, Any]]:
         if not cap.isOpened():
             cap.release()
             continue
-        configure_webcam_capture(cap, 640, 480)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         ret, frame = cap.read()
         if ret and frame is not None:
             h, w = frame.shape[:2]
