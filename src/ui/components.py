@@ -60,7 +60,6 @@ class GraphiteCardShell(QFrame):
         super().__init__(parent)
         self.setObjectName("GraphiteCardShell")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        apply_airy_drop_shadow(self)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -74,10 +73,49 @@ class GraphiteCardShell(QFrame):
         painter.fillPath(path, grad)
 
 
+def _bake_card_shadow_pixmap(win_w: int, win_h: int, card_geom, dpr: float) -> QPixmap:
+    """
+    Renders the exact airy drop shadow (blur 28px, offset (0, 8), alpha 64) ONCE
+    per window size so live video frames incur 0ms Gaussian blur overhead.
+    """
+    from PySide6.QtWidgets import QGraphicsDropShadowEffect, QGraphicsPixmapItem, QGraphicsScene
+
+    pw = max(1, int(round(win_w * dpr)))
+    ph = max(1, int(round(win_h * dpr)))
+    shape_pix = QPixmap(pw, ph)
+    shape_pix.setDevicePixelRatio(dpr)
+    shape_pix.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(shape_pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(card_geom), Tokens.RADIUS_CARD, Tokens.RADIUS_CARD)
+    p.fillPath(path, QColor(20, 20, 24, 255))
+    p.end()
+
+    scene = QGraphicsScene()
+    item = QGraphicsPixmapItem(shape_pix)
+    eff = QGraphicsDropShadowEffect(scene)
+    eff.setBlurRadius(28)
+    eff.setOffset(0, 8)
+    eff.setColor(QColor(0, 0, 0, 64))
+    item.setGraphicsEffect(eff)
+    scene.addItem(item)
+
+    out_pix = QPixmap(pw, ph)
+    out_pix.setDevicePixelRatio(dpr)
+    out_pix.fill(Qt.GlobalColor.transparent)
+    sp = QPainter(out_pix)
+    sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    scene.render(sp, QRectF(0, 0, win_w, win_h), QRectF(0, 0, win_w, win_h))
+    sp.end()
+    return out_pix
+
+
 class FloatingCardWindow(QWidget):
     """
     Frameless translucent desktop window housing a GraphiteCardShell
-    with 26px outer shadow clearance.
+    with 26px outer shadow clearance and cached drop shadow.
     """
 
     closed = Signal()
@@ -93,6 +131,8 @@ class FloatingCardWindow(QWidget):
         self.setStyleSheet(GLOBAL_BORDERLESS_QSS)
 
         self._drag_offset: Optional[QPoint] = None
+        self._shadow_pixmap: Optional[QPixmap] = None
+        self._shadow_key = None
 
         outer = QVBoxLayout(self)
         m = Tokens.OUTER_SHADOW_MARGIN
@@ -107,6 +147,18 @@ class FloatingCardWindow(QWidget):
             Tokens.CARD_PAD_H, Tokens.CARD_PAD_V, Tokens.CARD_PAD_H, Tokens.CARD_PAD_V
         )
         self.card_layout.setSpacing(Tokens.GROUP_GAP)
+
+    def paintEvent(self, event) -> None:
+        cg = self.card.geometry()
+        if cg.width() <= 0 or cg.height() <= 0:
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        key = (self.width(), self.height(), cg.x(), cg.y(), cg.width(), cg.height(), dpr)
+        if self._shadow_pixmap is None or self._shadow_key != key:
+            self._shadow_pixmap = _bake_card_shadow_pixmap(self.width(), self.height(), cg, dpr)
+            self._shadow_key = key
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._shadow_pixmap)
 
     def begin_drag(self, global_pos: QPoint) -> None:
         self._drag_offset = global_pos - self.frameGeometry().topLeft()
@@ -237,10 +289,11 @@ class QuietViewport(RecessedWell):
     def set_bgr_frame(self, frame_bgr: np.ndarray) -> None:
         if frame_bgr is None or frame_bgr.size == 0:
             return
-        rgb = frame_bgr[:, :, ::-1].copy()
-        h, w, ch = rgb.shape
-        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
-        self._pixmap = QPixmap.fromImage(qimg.copy())
+        if not frame_bgr.flags["C_CONTIGUOUS"]:
+            frame_bgr = np.ascontiguousarray(frame_bgr)
+        h, w = frame_bgr.shape[:2]
+        qimg = QImage(frame_bgr.data, w, h, frame_bgr.strides[0], QImage.Format.Format_BGR888)
+        self._pixmap = QPixmap.fromImage(qimg)
         self.update()
 
     def set_subtitle(self, text: str, alpha: float) -> None:

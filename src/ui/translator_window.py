@@ -8,14 +8,16 @@ active prediction & Top-3 telemetry, clickable word predictions, command-pose
 hold progress bar, and a collapsed-by-default shortcuts accordion.
 """
 
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtCore import QRectF, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QShortcut
+from src.utils.camera_gui import configure_webcam_capture
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -145,6 +147,70 @@ class _FlatProgressWell(QWidget):
             painter.fillPath(fill_path, self._color)
 
 
+class _CaptureInferenceWorker(QThread):
+    """
+    Runs camera capture + MediaPipe + YOLO/MLP off the GUI main thread so
+    window dragging, switches, and hover states remain at full 60 FPS.
+    """
+
+    frame_ready = Signal()
+
+    def __init__(self, pipeline: Any, cap: cv2.VideoCapture, is_webcam: bool, source_label: str):
+        super().__init__()
+        self.pipeline = pipeline
+        self.cap = cap
+        self.is_webcam = is_webcam
+        self.source_label = source_label
+        self._running = True
+        self._paused = False
+        self._lock = threading.Lock()
+        self._latest_frame: Optional[np.ndarray] = None
+        self._latest_fps: float = 0.0
+
+    def set_paused(self, paused: bool) -> None:
+        self._paused = bool(paused)
+
+    def stop(self) -> None:
+        self._running = False
+
+    def take_latest(self) -> Tuple[Optional[np.ndarray], float]:
+        with self._lock:
+            frm = self._latest_frame
+            fps = self._latest_fps
+            self._latest_frame = None
+        return frm, fps
+
+    def run(self) -> None:
+        prev_time = time.perf_counter()
+        fps = 0.0
+        while self._running:
+            if self._paused:
+                self.msleep(25)
+                continue
+            ret, frame = self.cap.read()
+            if not ret or frame is None:
+                if not self.is_webcam:
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
+                self.msleep(10)
+                continue
+
+            if self.is_webcam and self.pipeline.mirror_mode:
+                frame = cv2.flip(frame, 1)
+
+            now = time.perf_counter()
+            fps = 0.9 * fps + 0.1 * (1.0 / max(1e-4, now - prev_time))
+            prev_time = now
+
+            annotated = self.pipeline.process_and_annotate_frame(
+                frame, fps=fps, source_label=self.source_label, render_hud=False
+            )
+            with self._lock:
+                self._latest_frame = annotated
+                self._latest_fps = fps
+            self.frame_ready.emit()
+
+
 class BisindoInstrumentWindow(FloatingCardWindow):
     """Main Quiet Graphite Instrument desktop shell driving BisindoPipeline."""
 
@@ -162,12 +228,12 @@ class BisindoInstrumentWindow(FloatingCardWindow):
         self.is_webcam = isinstance(source, int)
 
         self.cap: Optional[cv2.VideoCapture] = None
+        self.worker: Optional[_CaptureInferenceWorker] = None
         self.image_files: List[Path] = []
         self.image_idx: int = 0
         self.paused: bool = False
         self.last_annotated: Optional[np.ndarray] = None
         self.source_label: str = ""
-        self.prev_time: float = time.perf_counter()
         self.fps: float = 0.0
 
         self.resize(1056, 676)
@@ -175,11 +241,12 @@ class BisindoInstrumentWindow(FloatingCardWindow):
         self._bind_shortcuts()
         self._init_source()
 
-        self.frame_timer = QTimer(self)
-        self.frame_timer.setInterval(15)
-        self.frame_timer.timeout.connect(self._step_frame)
         if not self.is_image_mode and self.cap is not None:
-            self.frame_timer.start()
+            self.worker = _CaptureInferenceWorker(
+                self.pipeline, self.cap, self.is_webcam, self.source_label
+            )
+            self.worker.frame_ready.connect(self._on_worker_frame, Qt.ConnectionType.QueuedConnection)
+            self.worker.start()
 
     def _build_ui(self) -> None:
         # 1. Top Draggable Header
@@ -496,8 +563,8 @@ class BisindoInstrumentWindow(FloatingCardWindow):
             self.viewport.set_empty_text(f"Gagal membuka sumber input: {self.source}")
             return
 
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        if self.is_webcam:
+            configure_webcam_capture(self.cap, 640, 480)
         self.src_lbl.setText(self.source_label)
 
     def _process_static_image(self) -> None:
@@ -528,25 +595,13 @@ class BisindoInstrumentWindow(FloatingCardWindow):
             self.image_idx = (self.image_idx + 1) % len(self.image_files)
             self._process_static_image()
 
-    def _step_frame(self) -> None:
-        if self.paused or self.cap is None:
+    def _on_worker_frame(self) -> None:
+        if self.worker is None:
             return
-        ret, frame = self.cap.read()
-        if not ret:
-            if not self.is_webcam:
-                self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        annotated, fps = self.worker.take_latest()
+        if annotated is None:
             return
-
-        if self.is_webcam and self.pipeline.mirror_mode:
-            frame = cv2.flip(frame, 1)
-
-        now = time.perf_counter()
-        self.fps = 0.9 * self.fps + 0.1 * (1.0 / max(1e-4, now - self.prev_time))
-        self.prev_time = now
-
-        annotated = self.pipeline.process_and_annotate_frame(
-            frame, fps=self.fps, source_label=self.source_label, render_hud=False
-        )
+        self.fps = fps
         self.last_annotated = annotated
         self.viewport.set_bgr_frame(annotated)
         self._sync_telemetry()
@@ -685,6 +740,8 @@ class BisindoInstrumentWindow(FloatingCardWindow):
 
     def _toggle_pause(self) -> None:
         self.paused = not self.paused
+        if self.worker is not None:
+            self.worker.set_paused(self.paused)
         if hasattr(self, "pause_btn"):
             self.pause_btn.set_button_text("Lanjutkan" if self.paused else "Jeda Video")
         self._sync_telemetry()
@@ -716,8 +773,10 @@ class BisindoInstrumentWindow(FloatingCardWindow):
         self._sync_telemetry()
 
     def closeEvent(self, event) -> None:
-        if hasattr(self, "frame_timer"):
-            self.frame_timer.stop()
+        if self.worker is not None:
+            self.worker.stop()
+            self.worker.wait(1500)
+            self.worker = None
         if self.cap is not None:
             self.cap.release()
             self.cap = None

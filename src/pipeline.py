@@ -113,7 +113,7 @@ class BisindoPipeline:
             min_detection_confidence=0.25 if static_image_mode else 0.45,
             min_presence_confidence=0.25 if static_image_mode else 0.45,
             min_tracking_confidence=0.25 if static_image_mode else 0.35,
-            det_max_width=640,
+            det_max_width=480,
             reject_face_overlap=not static_image_mode,
         )
 
@@ -125,8 +125,19 @@ class BisindoPipeline:
         )
 
         # Load YOLOv11n-cls (preferred) or fallback to legacy detection weights
+        import torch
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        if self.device == "cpu":
+            # Cap CPU threads at 4 to avoid OpenMP contention on many-core laptops
+            opt_threads = min(4, os.cpu_count() or 4)
+            torch.set_num_threads(opt_threads)
+
         self.yolo_model = None
         self.is_cls_model = False
+        self._yolo_cls_torch = None
+        self._cls_idx_map: List[Tuple[int, int]] = []
+        self._last_p_yolo: Optional[np.ndarray] = None
+        self._yolo_frame_tick: int = 0
         chosen_yolo = yolo_model_path
         if not chosen_yolo:
             cls_default = PROJECT_ROOT / "weights" / "bisindo_yolov11n_cls_best.pt"
@@ -141,7 +152,29 @@ class BisindoPipeline:
             print(f"Memuat bobot YOLOv11 dari {chosen_yolo}...")
             self.yolo_model = YOLO(chosen_yolo)
             self.is_cls_model = (getattr(self.yolo_model, "task", "") == "classify")
-            mode_lbl = "Classification (YOLOv11n-cls)" if self.is_cls_model else "Detection (YOLOv11n)"
+            if self.is_cls_model:
+                cls_to_idx = {c: i for i, c in enumerate(BISINDO_CLASSES)}
+                self._cls_idx_map = [
+                    (int(k), cls_to_idx[name])
+                    for k, name in self.yolo_model.names.items()
+                    if name in cls_to_idx
+                ]
+                try:
+                    inner = self.yolo_model.model.eval().to(self.device)
+                    try:
+                        inner.fuse(verbose=False)
+                    except Exception:
+                        pass
+                    if self.device == "cpu":
+                        dummy = torch.zeros(1, 3, 224, 224, device=self.device)
+                        with torch.inference_mode():
+                            traced = torch.jit.trace(inner, dummy)
+                            self._yolo_cls_torch = torch.jit.freeze(traced)
+                    else:
+                        self._yolo_cls_torch = inner
+                except Exception:
+                    self._yolo_cls_torch = None
+            mode_lbl = f"Classification (YOLOv11n-cls, {self.device.upper()})" if self.is_cls_model else "Detection (YOLOv11n)"
             print(f"Model YOLOv11 siap digunakan [{mode_lbl}].")
         else:
             print("PERINGATAN: Bobot YOLOv11 belum ditemukan.")
@@ -283,6 +316,19 @@ class BisindoPipeline:
         cls_to_idx = {c: i for i, c in enumerate(BISINDO_CLASSES)}
 
         if self.is_cls_model:
+            if self._yolo_cls_torch is not None:
+                import torch
+                rgb = np.ascontiguousarray(roi_sq[:, :, ::-1].transpose(2, 0, 1))
+                tensor = torch.from_numpy(rgb).to(device=self.device, dtype=torch.float32).div_(255.0).unsqueeze(0)
+                with torch.inference_mode():
+                    out = self._yolo_cls_torch(tensor)
+                if isinstance(out, (tuple, list)):
+                    out = out[0]
+                raw_probs = out.squeeze(0).detach().cpu().numpy()
+                for src_k, dst_i in self._cls_idx_map:
+                    probs_vec[dst_i] = float(raw_probs[src_k])
+                return probs_vec
+
             res = self.yolo_model.predict(roi_sq, imgsz=224, verbose=False)
             raw_probs = res[0].probs.data.cpu().numpy()
             names = self.yolo_model.names
@@ -317,11 +363,10 @@ class BisindoPipeline:
         Processes a clean frame through MediaPipe, Velocity Filter, Square Unified ROI,
         and Hybrid Ensemble (YOLOv11n-cls + Landmark MLP) and optionally renders OpenCV HUD.
         """
-        clean_frame = frame.copy()
-        h, w = clean_frame.shape[:2]
+        h, w = frame.shape[:2]
 
-        # 1. MediaPipe 42 Keypoints on clean frame
-        res = self.detector.process_frame(clean_frame)
+        # 1. MediaPipe 42 Keypoints directly on read-only input frame (zero copy)
+        res = self.detector.process_frame(frame)
 
         # 2. Velocity Filter
         if bypass_velocity_filter:
@@ -340,14 +385,19 @@ class BisindoPipeline:
             is_stable = vel_res['is_stable']
             speed = vel_res['max_speed']
 
-        # 3. 1:1 Square Unified ROI
+        # 3. 1:1 Square Unified ROI + single annotated copy
         roi_info = compute_square_unified_roi(
             res.landmarks_left, res.landmarks_right, w, h,
             padding_ratio=0.35, interaction_threshold=0.75
         )
 
-        # Draw landmarks ONLY on annotated copy
-        annotated = self.detector.draw_landmarks(clean_frame, res)
+        roi_sq: Optional[np.ndarray] = None
+        if is_stable and roi_info['square_box'] is not None:
+            # Crop clean ROI directly from untouched `frame` before drawing landmarks!
+            roi_sq = crop_square_roi(frame, roi_info['square_box'], out_size=224)
+
+        annotated = frame.copy()
+        self.detector.draw_landmarks(annotated, res, inplace=True)
 
         if self.cmd_cooldown > 0:
             self.cmd_cooldown -= 1
@@ -360,18 +410,14 @@ class BisindoPipeline:
         pred_letter = "-"
         pred_conf = 0.0
         disambig_note: Optional[str] = None
-        roi_sq_preview: Optional[np.ndarray] = None
+        roi_sq_preview: Optional[np.ndarray] = roi_sq
         cmd_status_bar: Optional[tuple] = None
         letter_hold_bar: Optional[tuple] = None
 
-        if is_stable and roi_info['square_box'] is not None:
+        if is_stable and roi_sq is not None:
             self.non_stable_streak = 0
             for box in roi_info['boxes']:
                 cv2.rectangle(annotated, (box[0], box[1]), (box[2], box[3]), (0, 255, 0), 2)
-
-            # Crop exact clean square ROI (zero drawings inside!)
-            roi_sq = crop_square_roi(clean_frame, roi_info['square_box'], out_size=224)
-            roi_sq_preview = roi_sq
 
             cmd = (
                 detect_command_pose(res.landmarks_left, res.landmarks_right)
@@ -409,12 +455,19 @@ class BisindoPipeline:
                 # Lock out letter recognition briefly while user relaxes command gesture
                 self._reset_cmd_hold()
                 self.prob_buffer.clear()
+                self._last_p_yolo = None
+                self._yolo_frame_tick = 0
                 self.last_stable_letter = ""
                 self.stable_letter_frames = 0
                 active_pred = "LEPAS POSE..."
             else:
                 self._reset_cmd_hold()
-                p_yolo = self._predict_yolo_probs(clean_frame, roi_sq)
+                if bypass_velocity_filter or self._last_p_yolo is None or (self._yolo_frame_tick % 2 == 0):
+                    p_yolo = self._predict_yolo_probs(frame, roi_sq)
+                    self._last_p_yolo = p_yolo
+                else:
+                    p_yolo = self._last_p_yolo
+                self._yolo_frame_tick += 1
                 p_lm = self.landmark_clf.predict_proba(res.landmarks_left, res.landmarks_right) if self.landmark_clf else None
 
                 if p_yolo is not None and p_lm is not None:
@@ -473,6 +526,8 @@ class BisindoPipeline:
 
         elif state == TransitionState.TRANSITION:
             self._reset_cmd_hold()
+            self._last_p_yolo = None
+            self._yolo_frame_tick = 0
             self.last_stable_letter = ""
             self.stable_letter_frames = 0
             self.non_stable_streak += 1
@@ -483,6 +538,8 @@ class BisindoPipeline:
             active_pred = "TRANSISI..."
         else:
             self._reset_cmd_hold()
+            self._last_p_yolo = None
+            self._yolo_frame_tick = 0
             self.last_stable_letter = ""
             self.stable_letter_frames = 0
             self.post_cmd_lockout = 0
@@ -708,8 +765,12 @@ class BisindoPipeline:
             print(f"Error: Gagal membuka sumber input '{source}'")
             return
 
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        if is_webcam:
+            from src.utils.camera_gui import configure_webcam_capture
+            configure_webcam_capture(cap, 640, 480)
+        else:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
         print(f"\n=== BISINDO Pipeline Berjalan ({source_lbl}) ===")
         print("Kontrol: [q] Keluar | [m] Mirror | [g] PoseCmd | [Spasi] Spasi/Jeda | [b/Bksp] Hapus 1 | [Enter] Pilih/Kirim | [c] Clear | [s] Foto\n")

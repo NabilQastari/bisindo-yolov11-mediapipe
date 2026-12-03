@@ -39,7 +39,7 @@ class DualHandDetector:
         min_detection_confidence: Optional[float] = None,
         min_presence_confidence: Optional[float] = None,
         min_tracking_confidence: Optional[float] = None,
-        det_max_width: int = 640,
+        det_max_width: int = 480,
         reject_face_overlap: Optional[bool] = None,
         min_hand_score: Optional[float] = None,
     ):
@@ -86,16 +86,16 @@ class DualHandDetector:
         if self._face_cascade is None:
             return []
         self._face_frame_counter += 1
-        # Run face scan every 3 frames at compact 320px width (~1-2ms overhead)
-        if self._face_frame_counter % 3 == 1 or not self._cached_face_boxes:
+        # Run face scan strictly every 6 frames at 240px width (~0.6ms amortized overhead)
+        if self._face_frame_counter % 6 == 1:
             dh, dw = det_frame_bgr.shape[:2]
-            scale = min(1.0, 320.0 / float(max(1, dw)))
+            scale = min(1.0, 240.0 / float(max(1, dw)))
             sw = max(1, int(round(dw * scale)))
             sh = max(1, int(round(dh * scale)))
             small = cv2.resize(det_frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA) if scale < 1.0 else det_frame_bgr
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             faces = self._face_cascade.detectMultiScale(
-                gray, scaleFactor=1.18, minNeighbors=4, minSize=(36, 36)
+                gray, scaleFactor=1.20, minNeighbors=4, minSize=(28, 28)
             )
             boxes: List[Tuple[float, float, float, float]] = []
             for (fx, fy, fw, fh) in faces:
@@ -241,9 +241,10 @@ class DualHandDetector:
         self,
         frame_bgr: np.ndarray,
         result: HandDetectionResult,
+        inplace: bool = False,
     ) -> np.ndarray:
         """Draws landmarks on the frame with distinct colors for left and right hands."""
-        annotated = frame_bgr.copy()
+        annotated = frame_bgr if inplace else frame_bgr.copy()
         h, w, _ = frame_bgr.shape
 
         for is_present, lms, color in [
