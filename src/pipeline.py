@@ -126,11 +126,16 @@ class BisindoPipeline:
 
         # Load YOLOv11n-cls (preferred) or fallback to legacy detection weights
         import torch
+        opt_threads = min(4, os.cpu_count() or 4)
+        cv2.setNumThreads(opt_threads)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         if self.device == "cpu":
-            # Cap CPU threads at 4 to avoid OpenMP contention on many-core laptops
-            opt_threads = min(4, os.cpu_count() or 4)
+            # Cap CPU threads at 4 + 1 interop thread to prevent thread storms on many-core laptops
             torch.set_num_threads(opt_threads)
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
 
         self.yolo_model = None
         self.is_cls_model = False
@@ -170,8 +175,12 @@ class BisindoPipeline:
                         with torch.inference_mode():
                             traced = torch.jit.trace(inner, dummy)
                             self._yolo_cls_torch = torch.jit.freeze(traced)
+                            _ = self._yolo_cls_torch(dummy)
                     else:
                         self._yolo_cls_torch = inner
+                        dummy = torch.zeros(1, 3, 224, 224, device=self.device)
+                        with torch.inference_mode():
+                            _ = self._yolo_cls_torch(dummy)
                 except Exception:
                     self._yolo_cls_torch = None
             mode_lbl = f"Classification (YOLOv11n-cls, {self.device.upper()})" if self.is_cls_model else "Detection (YOLOv11n)"
@@ -750,22 +759,18 @@ class BisindoPipeline:
 
         is_webcam = isinstance(source, int)
         if is_webcam:
-            cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
+            from src.utils.camera_gui import open_webcam_capture
+            cap = open_webcam_capture(int(source), 1280, 720)
             source_lbl = f"Webcam {source}"
         else:
             cap = cv2.VideoCapture(source)
             source_lbl = f"Video: {Path(source).name}"
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
         if not cap.isOpened():
             print(f"Error: Gagal membuka sumber input '{source}'")
             return
-
-        if is_webcam:
-            from src.utils.camera_gui import configure_webcam_capture
-            configure_webcam_capture(cap, 1280, 720)
-        else:
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
         print(f"\n=== BISINDO Pipeline Berjalan ({source_lbl}) ===")
         print("Kontrol: [q] Keluar | [m] Mirror | [g] PoseCmd | [Spasi] Spasi/Jeda | [b/Bksp] Hapus 1 | [Enter] Pilih/Kirim | [c] Clear | [s] Foto\n")

@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QRectF, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QShortcut
-from src.utils.camera_gui import configure_webcam_capture
+from src.utils.camera_gui import open_webcam_capture
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -75,6 +75,7 @@ class _CommandHoldStrip(QFrame):
         lay.addWidget(self.dot)
         lay.addWidget(self.lbl, 1)
         lay.addWidget(self.bar)
+        self._last_key: Optional[tuple] = None
 
     def update_state(
         self,
@@ -88,33 +89,37 @@ class _CommandHoldStrip(QFrame):
         if cmd_hold is not None:
             cmd_name, ratio = cmd_hold
             color = Tokens.ACCENT_POSITIVE if cmd_name == "ENTER" else Tokens.ACCENT_INFO
-            self.dot.set_color(color)
             lbl = "Menahan pose Enter / Kirim" if cmd_name == "ENTER" else "Menahan pose Hapus 1 huruf"
-            self.lbl.setText(lbl)
-            self.bar.set_progress(ratio, color)
-            self.bar.setVisible(True)
+            key = ("cmd", color, lbl, round(ratio, 2), True)
         elif lockout:
-            self.bar.setVisible(False)
-            self.dot.set_color(Tokens.ACCENT_WARNING)
-            self.lbl.setText("Lepas pose perintah...")
+            color, lbl, ratio, show_bar = Tokens.ACCENT_WARNING, "Lepas pose perintah...", 0.0, False
+            key = ("lock", color, lbl, 0.0, False)
         elif letter_hold is not None:
             ch, ratio = letter_hold
-            self.dot.set_color(Tokens.ACCENT_INFO)
-            self.lbl.setText(f"Menahan huruf {ch}")
-            self.bar.set_progress(ratio, Tokens.ACCENT_INFO)
-            self.bar.setVisible(True)
+            color, lbl, show_bar = Tokens.ACCENT_INFO, f"Menahan huruf {ch}", True
+            key = ("let", color, lbl, round(ratio, 2), True)
         elif toast_text and toast_alpha > 0.05:
-            self.bar.setVisible(False)
-            self.dot.set_color(Tokens.ACCENT_POSITIVE)
-            self.lbl.setText(toast_text)
+            color, lbl, ratio, show_bar = Tokens.ACCENT_POSITIVE, toast_text, 0.0, False
+            key = ("toast", color, lbl, 0.0, False)
         elif paused:
-            self.bar.setVisible(False)
-            self.dot.set_color(Tokens.ACCENT_WARNING)
-            self.lbl.setText("Pemutaran dijeda")
+            color, lbl, ratio, show_bar = Tokens.ACCENT_WARNING, "Pemutaran dijeda", 0.0, False
+            key = ("pause", color, lbl, 0.0, False)
         else:
+            color, lbl, ratio, show_bar = Tokens.TEXT_MUTED, "Tahan pose huruf stabil untuk mengeja", 0.0, False
+            key = ("idle", color, lbl, 0.0, False)
+
+        if key == self._last_key:
+            return
+        self._last_key = key
+        self.dot.set_color(key[1])
+        if self.lbl.text() != key[2]:
+            self.lbl.setText(key[2])
+        if key[4]:
+            self.bar.set_progress(key[3], key[1])
+            if not self.bar.isVisible():
+                self.bar.setVisible(True)
+        elif self.bar.isVisible():
             self.bar.setVisible(False)
-            self.dot.set_color(Tokens.TEXT_MUTED)
-            self.lbl.setText("Tahan pose huruf stabil untuk mengeja")
 
 
 class _FlatProgressWell(QWidget):
@@ -149,8 +154,11 @@ class _FlatProgressWell(QWidget):
 
 class _CaptureInferenceWorker(QThread):
     """
-    Runs camera capture + MediaPipe + YOLO/MLP off the GUI main thread so
-    window dragging, switches, and hover states remain at full 60 FPS.
+    Decoupled producer-consumer worker:
+    - Webcam mode spawns a continuous camera grabber thread so DirectShow
+      buffer wait (33ms+) overlaps 100% with MediaPipe/YOLO CPU compute and
+      always feeds the newest live frame without FIFO lag.
+    - GUI thread remains completely non-blocking at full 60 FPS.
     """
 
     frame_ready = Signal()
@@ -164,6 +172,9 @@ class _CaptureInferenceWorker(QThread):
         self._running = True
         self._paused = False
         self._lock = threading.Lock()
+        self._raw_lock = threading.Lock()
+        self._raw_event = threading.Event()
+        self._raw_frame: Optional[np.ndarray] = None
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_fps: float = 0.0
 
@@ -172,6 +183,7 @@ class _CaptureInferenceWorker(QThread):
 
     def stop(self) -> None:
         self._running = False
+        self._raw_event.set()
 
     def take_latest(self) -> Tuple[Optional[np.ndarray], float]:
         with self._lock:
@@ -180,35 +192,64 @@ class _CaptureInferenceWorker(QThread):
             self._latest_frame = None
         return frm, fps
 
-    def run(self) -> None:
-        prev_time = time.perf_counter()
-        fps = 0.0
+    def _webcam_grab_loop(self) -> None:
         while self._running:
             if self._paused:
-                self.msleep(25)
+                time.sleep(0.025)
                 continue
             ret, frame = self.cap.read()
             if not ret or frame is None:
-                if not self.is_webcam:
-                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    continue
-                self.msleep(10)
+                time.sleep(0.008)
                 continue
+            with self._raw_lock:
+                self._raw_frame = frame
+            self._raw_event.set()
 
-            if self.is_webcam and self.pipeline.mirror_mode:
-                frame = cv2.flip(frame, 1)
+    def run(self) -> None:
+        grab_thread: Optional[threading.Thread] = None
+        if self.is_webcam:
+            grab_thread = threading.Thread(target=self._webcam_grab_loop, daemon=True)
+            grab_thread.start()
 
-            now = time.perf_counter()
-            fps = 0.9 * fps + 0.1 * (1.0 / max(1e-4, now - prev_time))
-            prev_time = now
+        prev_time = time.perf_counter()
+        fps = 0.0
+        try:
+            while self._running:
+                if self._paused:
+                    self.msleep(25)
+                    continue
 
-            annotated = self.pipeline.process_and_annotate_frame(
-                frame, fps=fps, source_label=self.source_label, render_hud=False
-            )
-            with self._lock:
-                self._latest_frame = annotated
-                self._latest_fps = fps
-            self.frame_ready.emit()
+                if self.is_webcam:
+                    if not self._raw_event.wait(timeout=0.10):
+                        continue
+                    self._raw_event.clear()
+                    with self._raw_lock:
+                        frame = self._raw_frame
+                        self._raw_frame = None
+                    if frame is None:
+                        continue
+                    if self.pipeline.mirror_mode:
+                        frame = cv2.flip(frame, 1)
+                else:
+                    ret, frame = self.cap.read()
+                    if not ret or frame is None:
+                        self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        continue
+
+                now = time.perf_counter()
+                fps = 0.9 * fps + 0.1 * (1.0 / max(1e-4, now - prev_time))
+                prev_time = now
+
+                annotated = self.pipeline.process_and_annotate_frame(
+                    frame, fps=fps, source_label=self.source_label, render_hud=False
+                )
+                with self._lock:
+                    self._latest_frame = annotated
+                    self._latest_fps = fps
+                self.frame_ready.emit()
+        finally:
+            if grab_thread is not None:
+                grab_thread.join(timeout=1.0)
 
 
 class BisindoInstrumentWindow(FloatingCardWindow):
@@ -235,6 +276,7 @@ class BisindoInstrumentWindow(FloatingCardWindow):
         self.last_annotated: Optional[np.ndarray] = None
         self.source_label: str = ""
         self.fps: float = 0.0
+        self._ui_cache: Dict[str, Any] = {}
 
         self.resize(1056, 676)
         self._build_ui()
@@ -550,7 +592,7 @@ class BisindoInstrumentWindow(FloatingCardWindow):
             return
 
         if self.is_webcam:
-            self.cap = cv2.VideoCapture(int(self.source), cv2.CAP_DSHOW)
+            self.cap = open_webcam_capture(int(self.source), 1280, 720)
             self.source_label = f"Kamera {self.source}"
         else:
             self.cap = cv2.VideoCapture(str(self.source))
@@ -563,8 +605,6 @@ class BisindoInstrumentWindow(FloatingCardWindow):
             self.viewport.set_empty_text(f"Gagal membuka sumber input: {self.source}")
             return
 
-        if self.is_webcam:
-            configure_webcam_capture(self.cap, 1280, 720)
         self.src_lbl.setText(self.source_label)
 
     def _process_static_image(self) -> None:
@@ -608,6 +648,7 @@ class BisindoInstrumentWindow(FloatingCardWindow):
 
     def _sync_telemetry(self) -> None:
         t: Dict[str, Any] = getattr(self.pipeline, "last_telemetry", {})
+        c = self._ui_cache
         state = t.get("state", "ABSENT")
 
         dot_color = (
@@ -615,40 +656,66 @@ class BisindoInstrumentWindow(FloatingCardWindow):
             else (Tokens.ACCENT_WARNING if state == "TRANSITION" else Tokens.TEXT_MUTED)
         )
         self.hdr_dot.set_color(dot_color)
-        self.fps_lbl.setText(f"{self.fps:.1f} FPS" if not self.is_image_mode else "Citra Statis")
+
+        fps_txt = f"{self.fps:.1f} FPS" if not self.is_image_mode else "Citra Statis"
+        if c.get("fps_txt") != fps_txt:
+            c["fps_txt"] = fps_txt
+            self.fps_lbl.setText(fps_txt)
 
         roi_mode = t.get("roi_mode", "idle")
         speed = t.get("speed", 0.0)
-        self.roi_meta_lbl.setText(f"{roi_mode} · v={speed:.2f}")
+        meta_txt = f"{roi_mode} · v={speed:.2f}"
+        if c.get("meta_txt") != meta_txt:
+            c["meta_txt"] = meta_txt
+            self.roi_meta_lbl.setText(meta_txt)
 
         letter = t.get("letter", "-")
         conf = t.get("conf", 0.0)
-        self.letter_lbl.setText(letter)
-        if letter != "-":
-            self.conf_lbl.setText(f"{conf * 100:.0f}%")
-            c_col = Tokens.ACCENT_POSITIVE if conf >= 0.65 else Tokens.ACCENT_WARNING
-            self.conf_lbl.setStyleSheet(f"color: {c_col}; background: transparent;")
-            self.letter_lbl.setStyleSheet(f"color: {Tokens.TEXT_PRIMARY}; background: transparent;")
-        else:
-            self.conf_lbl.setText("--")
-            self.conf_lbl.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
-            self.letter_lbl.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+        if c.get("letter") != letter:
+            c["letter"] = letter
+            self.letter_lbl.setText(letter)
+
+        letter_tone = "active" if letter != "-" else "muted"
+        if c.get("letter_tone") != letter_tone:
+            c["letter_tone"] = letter_tone
+            fg = Tokens.TEXT_PRIMARY if letter_tone == "active" else Tokens.TEXT_MUTED
+            self.letter_lbl.setStyleSheet(f"color: {fg}; background: transparent;")
+
+        conf_txt = f"{conf * 100:.0f}%" if letter != "-" else "--"
+        if c.get("conf_txt") != conf_txt:
+            c["conf_txt"] = conf_txt
+            self.conf_lbl.setText(conf_txt)
+
+        conf_col = (
+            Tokens.ACCENT_POSITIVE if (letter != "-" and conf >= 0.65)
+            else (Tokens.ACCENT_WARNING if letter != "-" else Tokens.TEXT_MUTED)
+        )
+        if c.get("conf_col") != conf_col:
+            c["conf_col"] = conf_col
+            self.conf_lbl.setStyleSheet(f"color: {conf_col}; background: transparent;")
 
         note = t.get("disambig_note") or ""
-        self.disambig_lbl.setText(note)
+        if c.get("note") != note:
+            c["note"] = note
+            self.disambig_lbl.setText(note)
 
         top3 = t.get("top3", [])
-        if top3:
-            self.top3_lbl.setText("  ".join(f"{c} {p * 100:.0f}%" for c, p in top3))
-        else:
-            self.top3_lbl.setText("Top-3: -")
+        top3_txt = "  ".join(f"{ch} {p * 100:.0f}%" for ch, p in top3) if top3 else "Top-3: -"
+        if c.get("top3_txt") != top3_txt:
+            c["top3_txt"] = top3_txt
+            self.top3_lbl.setText(top3_txt)
 
         draft = "".join(self.pipeline.recognized_letters)
-        self.draft_lbl.setText(f"{draft[-48:]}|" if draft else "|")
+        draft_txt = f"{draft[-48:]}|" if draft else "|"
+        if c.get("draft_txt") != draft_txt:
+            c["draft_txt"] = draft_txt
+            self.draft_lbl.setText(draft_txt)
 
-        # Update suggestion chips from live pipeline state
+        # Update suggestion chips only when changed
         suggs = list(self.pipeline.current_suggestions)
-        self._render_suggestions(suggs)
+        if c.get("suggs") != suggs:
+            c["suggs"] = suggs
+            self._render_suggestions(suggs)
 
         # Update live fading subtitle & toast directly
         now = time.perf_counter()
@@ -664,23 +731,27 @@ class BisindoInstrumentWindow(FloatingCardWindow):
             if (toast_txt and now < self.pipeline.toast_until)
             else 0.0
         )
-        # Update live dynamic Enter action clarity label + button text
+
+        # Cache Enter action clarity label + button text
         enter_kind, enter_target = self.pipeline._get_enter_action_summary()
-        if enter_kind == "complete" and enter_target:
-            self.enter_hint_lbl.setText(f"5-Jari / Enter: lengkapi -> {enter_target}")
-            self.enter_hint_lbl.setStyleSheet(f"color: {Tokens.ACCENT_INFO}; background: transparent;")
-            if self.enter_btn is not None:
-                self.enter_btn.set_button_text(f"Pilih {enter_target[:10]}")
-        elif enter_kind == "submit":
-            self.enter_hint_lbl.setText("5-Jari / Enter: kirim kalimat ke subtitle")
-            self.enter_hint_lbl.setStyleSheet(f"color: {Tokens.ACCENT_POSITIVE}; background: transparent;")
-            if self.enter_btn is not None:
-                self.enter_btn.set_button_text("Kirim")
-        else:
-            self.enter_hint_lbl.setText("5-Jari / Enter: eja huruf untuk saran atau kirim")
-            self.enter_hint_lbl.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
-            if self.enter_btn is not None:
-                self.enter_btn.set_button_text("Kirim")
+        enter_key = (enter_kind, enter_target)
+        if c.get("enter_key") != enter_key:
+            c["enter_key"] = enter_key
+            if enter_kind == "complete" and enter_target:
+                self.enter_hint_lbl.setText(f"5-Jari / Enter: lengkapi -> {enter_target}")
+                self.enter_hint_lbl.setStyleSheet(f"color: {Tokens.ACCENT_INFO}; background: transparent;")
+                if self.enter_btn is not None:
+                    self.enter_btn.set_button_text(f"Pilih {enter_target[:10]}")
+            elif enter_kind == "submit":
+                self.enter_hint_lbl.setText("5-Jari / Enter: kirim kalimat ke subtitle")
+                self.enter_hint_lbl.setStyleSheet(f"color: {Tokens.ACCENT_POSITIVE}; background: transparent;")
+                if self.enter_btn is not None:
+                    self.enter_btn.set_button_text("Kirim")
+            else:
+                self.enter_hint_lbl.setText("5-Jari / Enter: eja huruf untuk saran atau kirim")
+                self.enter_hint_lbl.setStyleSheet(f"color: {Tokens.TEXT_MUTED}; background: transparent;")
+                if self.enter_btn is not None:
+                    self.enter_btn.set_button_text("Kirim")
 
         self.viewport.set_subtitle(sub_txt if sub_alpha > 0.0 else "", sub_alpha)
         self.cmd_strip.update_state(

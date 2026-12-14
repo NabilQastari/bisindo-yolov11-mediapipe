@@ -260,8 +260,9 @@ def crop_square_roi(
     out_size: int = 224
 ) -> np.ndarray:
     """
-    Extracts an exact square region (with edge replication padding if square_box
-    crosses frame borders) and resizes it to (out_size, out_size).
+    Extracts an exact square region (with edge replication padding only on the
+    small clipped sub-region if square_box crosses frame borders) and resizes
+    to (out_size, out_size).
     """
     x1, y1, x2, y2 = square_box
     h, w = frame_bgr.shape[:2]
@@ -271,20 +272,22 @@ def crop_square_roi(
     pad_right = max(0, x2 - w)
     pad_bottom = max(0, y2 - h)
 
+    ix1 = max(0, x1)
+    iy1 = max(0, y1)
+    ix2 = min(w, x2)
+    iy2 = min(h, y2)
+
+    sub = frame_bgr[iy1:iy2, ix1:ix2]
+    if sub.size == 0:
+        return cv2.resize(frame_bgr, (out_size, out_size), interpolation=cv2.INTER_LINEAR)
+
     if pad_left > 0 or pad_top > 0 or pad_right > 0 or pad_bottom > 0:
-        padded = cv2.copyMakeBorder(
-            frame_bgr, pad_top, pad_bottom, pad_left, pad_right,
+        crop = cv2.copyMakeBorder(
+            sub, pad_top, pad_bottom, pad_left, pad_right,
             borderType=cv2.BORDER_REPLICATE
         )
-        x1 += pad_left
-        x2 += pad_left
-        y1 += pad_top
-        y2 += pad_top
     else:
-        padded = frame_bgr
+        crop = sub
 
-    crop = padded[y1:y2, x1:x2]
-    if crop.size == 0:
-        return cv2.resize(frame_bgr, (out_size, out_size), interpolation=cv2.INTER_AREA)
-
-    return cv2.resize(crop, (out_size, out_size), interpolation=cv2.INTER_AREA)
+    interp = cv2.INTER_AREA if crop.shape[0] > out_size else cv2.INTER_LINEAR
+    return cv2.resize(crop, (out_size, out_size), interpolation=interp)

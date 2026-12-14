@@ -86,16 +86,16 @@ class DualHandDetector:
         if self._face_cascade is None:
             return []
         self._face_frame_counter += 1
-        # Run face scan every 8 frames at 320px width (~0.5ms amortized overhead)
-        if self._face_frame_counter % 8 == 1:
+        # Run face scan every 12 frames at 240px width (~0.25ms amortized overhead)
+        if self._face_frame_counter % 12 == 1:
             dh, dw = det_frame_bgr.shape[:2]
-            scale = min(1.0, 320.0 / float(max(1, dw)))
+            scale = min(1.0, 240.0 / float(max(1, dw)))
             sw = max(1, int(round(dw * scale)))
             sh = max(1, int(round(dh * scale)))
-            small = cv2.resize(det_frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA) if scale < 1.0 else det_frame_bgr
+            small = cv2.resize(det_frame_bgr, (sw, sh), interpolation=cv2.INTER_LINEAR) if scale < 1.0 else det_frame_bgr
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             faces = self._face_cascade.detectMultiScale(
-                gray, scaleFactor=1.20, minNeighbors=5, minSize=(36, 36)
+                gray, scaleFactor=1.22, minNeighbors=5, minSize=(28, 28)
             )
             boxes: List[Tuple[float, float, float, float]] = []
             for (fx, fy, fw, fh) in faces:
@@ -162,12 +162,10 @@ class DualHandDetector:
             det_frame = cv2.resize(
                 frame_bgr,
                 (self.det_max_width, max(1, int(round(h * scale)))),
-                interpolation=cv2.INTER_AREA,
+                interpolation=cv2.INTER_LINEAR,
             )
         else:
             det_frame = frame_bgr
-
-        face_boxes = self._update_face_boxes(det_frame) if self.reject_face_overlap else []
 
         frame_rgb = cv2.cvtColor(det_frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
@@ -186,6 +184,10 @@ class DualHandDetector:
         out = HandDetectionResult()
         if not results.hand_landmarks:
             return out
+
+        # Run Haar face check ONLY when MediaPipe actually returns >= 1 candidate hand with modest confidence
+        need_face_check = self.reject_face_overlap and any(float(hi[0].score) < 0.78 for hi in results.handedness)
+        face_boxes = self._update_face_boxes(det_frame) if need_face_check else []
 
         entries = []
         for hand_lms, hand_info in zip(results.hand_landmarks, results.handedness):

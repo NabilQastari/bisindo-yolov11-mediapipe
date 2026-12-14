@@ -103,16 +103,16 @@ E:\Semester 5\C&V\Project Citra\
 - [x] Instalasi dependensi CV lengkap (`torch`, `torchvision`, `opencv-python`, `mediapipe`, `ultralytics`).
 - [x] Deteksi Hardware: AMD Radeon™ Graphics (iGPU) — optimasi inferensi CPU via Velocity Filter divalidasi.
 - [x] Implementasi kode modular `src/`:
-  - `src/utils/box_utils.py`: Adaptive Dual-Hand Unified Bounding Box & 1:1 Square Unified ROI (`compute_square_unified_roi`, `crop_square_roi`).
+  - `src/utils/box_utils.py`: Adaptive Dual-Hand Unified Bounding Box & 1:1 Square Unified ROI (`compute_square_unified_roi`, fast pre-clipped `crop_square_roi`).
   - `src/utils/geometry.py`: 3D joint angles, 174-dim Dual-Hand Feature Extractor (`extract_dual_hand_features`), authentic BISINDO geometric disambiguation (`disambiguate_bisindo_pair` M vs N, B vs F), & dedicated 1-hand command poses (`detect_command_pose`: **5-Jari Spread UP = ENTER**, **ILY = BACKSPACE**).
   - `src/utils/word_predictor.py`: `WordPredictor` kamus bahasa Indonesia (~230+ kata umum) dengan pembelajaran kata dinamis per sesi (`suggest`, `learn_word`).
-  - `src/ui/` (`graphite_theme.py`, `components.py`, `translator_window.py`): Sistem antarmuka desktop PySide6 berkonsep **"Quiet Graphite Instrument"** (borderless `FramelessWindowHint` + `WA_TranslucentBackground`, drop shadow `28px`, surface ramp `#1c1c20`–`#101012`, inner shadow pada viewport/input, toggle `42x22px`, akordion lipat `40px`, keycaps `Cascadia Mono`, & Live Subtitle terintegrasi).
-  - `src/utils/camera_gui.py`: Pemilih kamera & sumber input berbasis PySide6 ("Quiet Graphite Instrument") dengan pratinjau live 16:9 ter-recess, custom borderless selector, dan inline validation alert.
-  - `src/modules/velocity_filter.py`: Whole-Hand Velocity-Aware Transition Filter (`wrist_speed <= 0.28`, `finger_morph_speed <= 1.35`, `3` frame stabil) untuk mencegah huruf hantu selama transisi jari.
-  - `src/modules/dual_hand_detector.py`: MediaPipe Tasks HandLandmarker 42 keypoints extractor (`det_max_width=640`, label-collision guard, Haar face-overlap & score/scale rejection agar wajah tidak terdeteksi sebagai tangan).
+  - `src/ui/` (`graphite_theme.py`, `components.py`, `translator_window.py`): Sistem antarmuka desktop PySide6 berkonsep **"Quiet Graphite Instrument"** (borderless `FramelessWindowHint` + `WA_TranslucentBackground`, pre-baked drop shadow `28px` 0 ms per-frame, zero-copy `Format_BGR888`, QSS caching, & decoupled webcam grabber + CV inference thread).
+  - `src/utils/camera_gui.py`: Pemilih kamera & sumber input PySide6 non-blocking (`_CameraProbeWorker`, `open_webcam_capture` dengan negosiasi `1280x720 MJPG 30FPS` + fallback YUY2 aman, pratinjau live 16:9 ter-recess).
+  - `src/modules/velocity_filter.py`: Whole-Hand Velocity-Aware Transition Filter (`wrist_speed <= 0.38`, `finger_morph_speed <= 3.0` dengan deadband `0.045`, `2` frame stabil) anti-jitter & anti-huruf-hantu.
+  - `src/modules/dual_hand_detector.py`: MediaPipe Tasks HandLandmarker 42 keypoints extractor (`det_max_width=640`, label-collision guard, conditional Haar upper-face rejection agar wajah tidak terbaca tanpa membebani CPU).
   - `src/modules/landmark_classifier.py`: PyTorch 42-Keypoint Dual-Hand Landmark MLP (`LandmarkMLP` + `LandmarkClassifierWrapper`).
   - `src/dataset/prep_cls_dataset.py`, `src/dataset/live_sim.py`, & `src/dataset/collector.py`: Stratified multi-domain dataset prep + simulator kondisi webcam live (`flip`, `far`, `blur`, clutter) + webcam calibration collector (`run_collect.bat`).
-  - `src/pipeline.py`: Real-time multi-source Hybrid Ensemble pipeline (`0.50 YOLOv11n-cls + 0.50 Landmark MLP` + gate commit `conf >= 0.58`, `margin >= 0.16`, `hold = 6` frame + **post-command lockout `20` frame** agar pose hapus/enter tidak memicu huruf ulang + **Live Subtitle Bar** dengan smooth alpha fade-out).
+  - `src/pipeline.py`: Real-time multi-source Hybrid Ensemble pipeline (`0.50 YOLOv11n-cls torch.jit.freeze/CUDA + 0.50 Landmark MLP`, `45,66 ms` CPU 720p / ~`21,9 FPS`, akurasi validasi **98,6%**, gate `conf >= 0.48`, `margin >= 0.12`, `hold = 5` frame + post-command lockout `20` frame + Live Subtitle Bar fade-out).
   - `src/train_cls.py` & `src/train_landmarks.py`: Training pipeline (`run_train.bat`).
 - [x] Penggabungan Dataset Multi-Subjek di Drive E:: `Citra BISINDO` (312 citra) + `Binus BISINDO` (`data/raw/binus_bisindo`, 520 foto webcam kamar nyata).
 - [x] Upgrade Arsitektur ke Hybrid Ensemble v2.2 (Multi-Domain Training: **1.951 citra YOLO** + **16.948 sampel Landmark MLP**, **156 citra validasi**):

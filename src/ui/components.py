@@ -297,8 +297,11 @@ class QuietViewport(RecessedWell):
         self.update()
 
     def set_subtitle(self, text: str, alpha: float) -> None:
+        clamped = max(0.0, min(1.0, alpha))
+        if self._subtitle_text == text and abs(self._subtitle_alpha - clamped) < 0.015:
+            return
         self._subtitle_text = text
-        self._subtitle_alpha = max(0.0, min(1.0, alpha))
+        self._subtitle_alpha = clamped
         self.update()
 
     def paintEvent(self, event) -> None:

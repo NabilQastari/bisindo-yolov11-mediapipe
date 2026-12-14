@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
@@ -36,14 +36,42 @@ from src.ui.graphite_theme import Tokens, make_mono_font, make_ui_font
 
 
 def configure_webcam_capture(cap: cv2.VideoCapture, width: int = 1280, height: int = 720) -> None:
-    """Configures low-latency single-frame buffer and clean 16:9 resolution without FOURCC glitches."""
+    """Configures low-latency single-frame buffer and clean 16:9 resolution."""
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_FPS, 30)
 
 
-def probe_cameras(max_to_test: int = 6) -> List[Dict[str, Any]]:
+def open_webcam_capture(camera_index: int, width: int = 1280, height: int = 720) -> cv2.VideoCapture:
+    """
+    Opens a Windows DirectShow webcam requesting 1280x720 MJPG 30FPS first (avoiding
+    10FPS uncompressed YUY2 USB bandwidth bottlenecks on modern laptops), and falls back
+    cleanly without forcing FOURCC if the camera driver downscales or fails readback.
+    """
+    cap = cv2.VideoCapture(int(camera_index), cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        return cap
+
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    cap.set(cv2.CAP_PROP_FPS, 30)
+
+    ret, frame = cap.read()
+    if ret and frame is not None and frame.shape[1] >= min(960, width):
+        return cap
+
+    # Driver rejected MJPG or cropped resolution: reopen cleanly without FOURCC override
+    cap.release()
+    cap = cv2.VideoCapture(int(camera_index), cv2.CAP_DSHOW)
+    if cap.isOpened():
+        configure_webcam_capture(cap, width, height)
+    return cap
+
+
+def probe_cameras(max_to_test: int = 4) -> List[Dict[str, Any]]:
     """
     Scans indices 0..max_to_test-1 on Windows using DirectShow and returns
     a list of working cameras with their index, resolution, and display label.
@@ -70,6 +98,19 @@ def probe_cameras(max_to_test: int = 6) -> List[Dict[str, Any]]:
     return found
 
 
+class _CameraProbeWorker(QThread):
+    """Non-blocking background scanner so selector UI opens instantaneously."""
+
+    scanned = Signal(list)
+
+    def __init__(self, max_to_test: int = 4, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._max = max_to_test
+
+    def run(self) -> None:
+        self.scanned.emit(probe_cameras(self._max))
+
+
 class InputSelectorWindow(FloatingCardWindow):
     """Quiet Graphite Instrument input & camera source selector."""
 
@@ -86,6 +127,7 @@ class InputSelectorWindow(FloatingCardWindow):
 
         self.cameras: List[Dict[str, Any]] = []
         self.preview_cap: Optional[cv2.VideoCapture] = None
+        self._probe_worker: Optional[_CameraProbeWorker] = None
         self.preview_timer = QTimer(self)
         self.preview_timer.setInterval(33)
         self.preview_timer.timeout.connect(self._tick_preview)
@@ -316,12 +358,21 @@ class InputSelectorWindow(FloatingCardWindow):
             self.preview_cap = None
 
     def _refresh_cameras(self) -> None:
+        if self._probe_worker is not None and self._probe_worker.isRunning():
+            return
         self._stop_preview()
         self.alert.clear_message()
-        self._set_status("Memindai kamera (0-5)...", "warning")
-        QApplication.processEvents()
+        self._set_status("Memindai kamera (0-3)...", "warning")
 
-        self.cameras = probe_cameras(max_to_test=6)
+        worker = _CameraProbeWorker(max_to_test=4, parent=self)
+        worker.scanned.connect(self._on_cameras_scanned)
+        worker.finished.connect(worker.deleteLater)
+        self._probe_worker = worker
+        worker.start()
+
+    def _on_cameras_scanned(self, cameras: List[Dict[str, Any]]) -> None:
+        self._probe_worker = None
+        self.cameras = cameras
         if self.cameras:
             self.cam_select.set_items([c["label"] for c in self.cameras], index=0)
             self._set_status(f"{len(self.cameras)} kamera aktif", "positive")
@@ -333,7 +384,7 @@ class InputSelectorWindow(FloatingCardWindow):
         else:
             self.cam_select.set_items(["Tidak ada kamera terdeteksi (Fallback 0)"], index=0)
             self.viewport.set_empty_text("Tidak ada kamera aktif ditemukan. Periksa koneksi lalu pindai ulang.")
-            self.info_readout.setText("Tidak ada perangkat kamera yang merespons pada indeks 0-5.")
+            self.info_readout.setText("Tidak ada perangkat kamera yang merespons pada indeks 0-3.")
             self._set_status("Kamera tidak ditemukan", "error")
 
     def _get_selected_camera_index(self) -> int:
@@ -355,13 +406,12 @@ class InputSelectorWindow(FloatingCardWindow):
         self.info_readout.setText(
             f"Device index: {cam_info['index']} | Capture: {cam_info['width']}x{cam_info['height']} | DirectShow"
         )
-        self.preview_cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
+        self.preview_cap = open_webcam_capture(cam_idx, 960, 540)
         if not self.preview_cap.isOpened():
             self.viewport.set_empty_text(f"Kamera {cam_idx} gagal dibuka")
             self._set_status(f"Kamera {cam_idx} gagal dibuka", "error")
             self.preview_cap = None
             return
-        configure_webcam_capture(self.preview_cap, 640, 480)
         self._set_status(f"Pratinjau kamera {cam_idx}", "positive")
         self.preview_timer.start()
 
@@ -472,6 +522,8 @@ class InputSelectorWindow(FloatingCardWindow):
 
     def closeEvent(self, event) -> None:
         self._stop_preview()
+        if self._probe_worker is not None and self._probe_worker.isRunning():
+            self._probe_worker.wait(800)
         super().closeEvent(event)
 
 
